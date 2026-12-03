@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E2436"/>
+      <stop offset="100%" stop-color="#10141F"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="35%" r="42%">
+      <stop offset="0%" stop-color="#FF9E44" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#E85D2A" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#E85D2A" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="starCore" cx="45%" cy="42%" r="55%">
+      <stop offset="0%" stop-color="#FFF3D1"/>
+      <stop offset="45%" stop-color="#FFB347"/>
+      <stop offset="100%" stop-color="#E05226"/>
+    </radialGradient>
+    <linearGradient id="leftPage" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FAF0DC"/>
+      <stop offset="100%" stop-color="#E6D2B0"/>
+    </linearGradient>
+    <linearGradient id="rightPage" x1="1" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#F6E9CE"/>
+      <stop offset="100%" stop-color="#DEC69E"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded squircle app background -->
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bg)" stroke="#323B54" stroke-width="3"/>
+
+  <!-- Warm Betelgeuse supergiant aura -->
+  <circle cx="128" cy="92" r="92" fill="url(#glow)"/>
+
+  <!-- Subtle distant Orion stars -->
+  <circle cx="62" cy="64" r="2.2" fill="#CBD5E8" opacity="0.65"/>
+  <circle cx="196" cy="70" r="2.5" fill="#FDE6B8" opacity="0.7"/>
+  <circle cx="182" cy="48" r="1.5" fill="#CBD5E8" opacity="0.45"/>
+  <circle cx="78" cy="46" r="1.5" fill="#CBD5E8" opacity="0.4"/>
+
+  <!-- Four-pointed subtle diffraction rays -->
+  <path d="M128 40 L133 83 L176 88 L133 93 L128 136 L123 93 L80 88 L123 83 Z" fill="#FFD180" opacity="0.32"/>
+
+  <!-- Betelgeuse glowing amber-red supergiant -->
+  <circle cx="128" cy="88" r="26" fill="url(#starCore)"/>
+  <circle cx="128" cy="88" r="26" fill="none" stroke="#FFE7B3" stroke-opacity="0.45" stroke-width="1.5"/>
+
+  <!-- Minimalist open book in warm Kindle parchment -->
+  <g transform="translate(0, 8)">
+    <!-- Book spine shadow -->
+    <path d="M46 184 Q88 172 128 186 Q168 172 210 184 L210 194 Q168 182 128 196 Q88 182 46 194 Z" fill="#090C14" opacity="0.55"/>
+
+    <!-- Left page -->
+    <path d="M48 128 Q88 118 126 134 L126 186 Q88 172 48 182 Z" fill="url(#leftPage)"/>
+    <!-- Right page -->
+    <path d="M208 128 Q168 118 130 134 L130 186 Q168 172 208 182 Z" fill="url(#rightPage)"/>
+
+    <!-- Center spine crease -->
+    <rect x="125.5" y="133" width="5" height="54" rx="2" fill="#B89B72" opacity="0.7"/>
+
+    <!-- Subtle warm text lines on pages -->
+    <g stroke="#8A7152" stroke-width="3.2" stroke-linecap="round" opacity="0.45">
+      <line x1="63" y1="142" x2="111" y2="145"/>
+      <line x1="63" y1="154" x2="111" y2="157"/>
+      <line x1="63" y1="166" x2="99" y2="168"/>
+      <line x1="145" y1="145" x2="193" y2="142"/>
+      <line x1="145" y1="157" x2="193" y2="154"/>
+      <line x1="145" y1="168" x2="181" y2="166"/>
+    </g>
+
+    <!-- Warm amber bookmark ribbon -->
+    <path d="M168 125 L180 123 L180 158 L174 152 L168 158 Z" fill="#E86A33"/>
+  </g>
+</svg>

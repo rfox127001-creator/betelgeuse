@@ -1,0 +1,19 @@
+[package]
+name = "betelgeuse"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Betelgeuse — a fast, zero-browser native Rust PDF & EPUB reader with 20 Eye-Care themes, Auto Best View, true Multiply highlights, and Persian RTL translation."
+
+[dependencies]
+base64 = "0.22"
+eframe = "0.29"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+percent-encoding = "2.3"
+quick-xml = { version = "0.41", features = ["escape-html"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3.27"
+ureq = { version = "2.10", features = ["json"] }
+zip = { version = "4.6", default-features = false, features = ["deflate-flate2"] }

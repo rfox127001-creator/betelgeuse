@@ -1,0 +1,258 @@
+use eframe::egui::{self, Pos2, Rect, RichText, Sense, UiBuilder};
+
+use super::{persian_bidi, SmartPdfReaderApp, ThemePalette};
+
+const DIVIDER: f32 = 8.0;
+
+fn split_rects(area: Rect, fraction: f32) -> (Rect, Rect, Rect) {
+    let width = (area.width() - DIVIDER).max(0.0);
+    let left_edge = area.left() + width * fraction.clamp(0.25, 0.75);
+    let right_edge = (left_edge + DIVIDER).min(area.right());
+    (
+        Rect::from_min_max(area.min, Pos2::new(left_edge, area.bottom())),
+        Rect::from_min_max(Pos2::new(right_edge, area.top()), area.max),
+        Rect::from_min_max(
+            Pos2::new(left_edge, area.top()),
+            Pos2::new(right_edge, area.bottom()),
+        ),
+    )
+}
+
+impl SmartPdfReaderApp {
+    pub(super) fn draw_bilingual(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        palette: ThemePalette,
+    ) {
+        let area = ui.available_rect_before_wrap();
+        let tab = &mut self.tabs[self.active_tab];
+        let clip = ui.clip_rect();
+        let (_, _, handle) = split_rects(area, tab.bilingual_fraction);
+        let response = ui.interact(
+            handle,
+            ui.id().with(("bilingual-divider", tab.document_id)),
+            Sense::click_and_drag(),
+        );
+        if response.hovered() || response.dragged() {
+            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if response.dragged() {
+            tab.bilingual_fraction = (tab.bilingual_fraction
+                + response.drag_delta().x / (area.width() - DIVIDER).max(1.0))
+            .clamp(0.25, 0.75);
+        }
+        if response.double_clicked() {
+            tab.bilingual_fraction = 0.5;
+        }
+        let (left, right, handle) = split_rects(area, tab.bilingual_fraction);
+        let id = tab.document_id;
+        ui.allocate_rect(area, Sense::hover());
+        let mut original = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("split-original", id))
+                .max_rect(left),
+        );
+        original.set_clip_rect(clip.intersect(left));
+        self.draw_document(ctx, &mut original, palette);
+
+        let mut translation = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("split-persian", id))
+                .max_rect(right),
+        );
+        translation.set_clip_rect(clip.intersect(right));
+        ui.painter().rect_filled(right, 0.0, palette.panel_bg);
+        let color = if response.hovered() || response.dragged() {
+            palette.accent
+        } else {
+            palette.border
+        };
+        ui.painter().vline(
+            handle.center().x,
+            handle.y_range(),
+            egui::Stroke::new(1.0_f32, color),
+        );
+        egui::Frame::none()
+            .inner_margin(12.0)
+            .show(&mut translation, |ui| {
+                self.draw_persian_pane(ctx, ui, palette);
+            });
+    }
+
+    fn draw_persian_pane(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: ThemePalette) {
+        let tab = &self.tabs[self.active_tab];
+        let (page, document_id) = (tab.page, tab.document_id);
+        let chapter = tab.epub.is_some();
+        let key = self.current_key_str();
+        let cached = key
+            .as_ref()
+            .and_then(|key| self.state.books.get(key))
+            .and_then(|book| book.translations.get(&page));
+        ui.horizontal_wrapped(|ui| {
+            ui.heading("Persian");
+            let unit = if chapter { "Chapter" } else { "Page" };
+            ui.small(format!("{unit} {page}"));
+        });
+        let mut translate = false;
+        ui.horizontal_wrapped(|ui| {
+            translate = ui
+                .add_enabled(
+                    !tab.translating && !tab.page_text.trim().is_empty(),
+                    egui::Button::new(if chapter {
+                        "Translate This Chapter"
+                    } else {
+                        "Translate This Page"
+                    }),
+                )
+                .clicked();
+            if ui
+                .add_enabled(cached.is_some(), egui::Button::new("Copy Persian"))
+                .clicked()
+            {
+                if let Some(text) = cached {
+                    ctx.copy_text(text.clone());
+                }
+            }
+        });
+        if translate {
+            self.translate_text(ctx, false, true);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let size_label = ui.label("Text size");
+            let size_changed = ui
+                .add(
+                    egui::DragValue::new(&mut self.state.persian_font_size)
+                        .range(14.0..=26.0)
+                        .speed(0.25)
+                        .suffix(" pt")
+                        .fixed_decimals(0),
+                )
+                .labelled_by(size_label.id)
+                .changed();
+            let spacing_label = ui.label("Line spacing");
+            let spacing_changed = ui
+                .add(
+                    egui::DragValue::new(&mut self.state.persian_line_spacing)
+                        .range(1.2..=2.1)
+                        .speed(0.02)
+                        .suffix("x")
+                        .fixed_decimals(2),
+                )
+                .labelled_by(spacing_label.id)
+                .changed();
+            if size_changed || spacing_changed {
+                self.save_state();
+            }
+        });
+        self.draw_ocr_controls(ctx, ui);
+        ui.separator();
+        let cached = key
+            .as_ref()
+            .and_then(|key| self.state.books.get(key))
+            .and_then(|book| book.translations.get(&page));
+        if let Some(text) = cached {
+            let size = self.state.persian_font_size.clamp(14.0, 26.0);
+            let spacing = self.state.persian_line_spacing.clamp(1.2, 2.1);
+            egui::ScrollArea::vertical()
+                .id_salt(("bilingual-page", document_id, page))
+                .show(ui, |ui| {
+                    let width = ui.available_width();
+                    ui.set_min_width(width);
+                    ui.spacing_mut().item_spacing.y = size * (spacing - 1.0);
+                    let max_chars = (width / (size * 0.63)).floor() as usize;
+                    for (rtl, line) in persian_bidi::format_persian_for_egui(text, max_chars) {
+                        if line.is_empty() {
+                            ui.add_space(size * 0.55);
+                        } else {
+                            let alignment = if rtl {
+                                egui::Align::Max
+                            } else {
+                                egui::Align::Min
+                            };
+                            ui.with_layout(egui::Layout::top_down(alignment), |ui| {
+                                ui.add(egui::Label::new(RichText::new(line).size(size)).wrap());
+                            });
+                        }
+                    }
+                });
+        } else {
+            let pending = self.tabs[self.active_tab].translating;
+            ui.colored_label(
+                palette.muted,
+                if pending {
+                    "Waiting for Persian translation…"
+                } else {
+                    "No saved translation for this location."
+                },
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::Vec2;
+
+    #[test]
+    fn pane_rectangles_share_the_available_space_and_clamp_the_divider() {
+        let area = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(1000.0, 600.0));
+        let (left, right, divider) = split_rects(area, 0.5);
+        assert_eq!(left.width(), right.width());
+        assert_eq!(left.right(), divider.left());
+        assert_eq!(right.left(), divider.right());
+        assert_eq!(left.width() + right.width() + divider.width(), area.width());
+        assert_eq!(
+            split_rects(area, 9.0).0.width(),
+            (area.width() - DIVIDER) * 0.75
+        );
+    }
+
+    #[test]
+    fn drawn_persian_pane_tracks_the_visible_page_and_ignores_selection_output() {
+        use crate::{reader_canvas::PageLayout, storage::AppState, BookTab};
+        let ctx = egui::Context::default();
+        let state = AppState::default();
+        let mut app = SmartPdfReaderApp::with_state(
+            &ctx,
+            state,
+            std::env::temp_dir().join("reader-bilingual-layout.json"),
+        );
+        let mut tab = BookTab::new(1, &app.state);
+        tab.current_book = Some("fixture.pdf".into());
+        tab.page_count = 2;
+        tab.layout = PageLayout::Single;
+        tab.in_flight_renders.extend([(10, 0), (11, 0), (12, 0)]);
+        tab.translation_output = "نتیجه انتخاب".to_owned();
+        app.tabs.push(tab);
+        app.activate_tab(1);
+        app.state
+            .books
+            .entry("fixture.pdf".into())
+            .or_default()
+            .translations = [(1, "صفحه نخست".to_owned()), (2, "صفحه دوم".to_owned())].into();
+        let palette = app.current_eye_profile().tone.palette();
+        for (page, expected) in [(1, "صفحه نخست"), (2, "صفحه دوم")] {
+            app.tabs[1].page = page;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 720.0))),
+                    ..egui::RawInput::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.draw_bilingual(ctx, ui, palette));
+                },
+            );
+            let expected = persian_bidi::reorder_line_for_egui(expected);
+            assert!(output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == expected && text.pos.x >= 600.0)
+            }));
+            let selection = persian_bidi::reorder_line_for_egui("نتیجه انتخاب");
+            assert!(!output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == selection)
+            }));
+        }
+    }
+}

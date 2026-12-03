@@ -1,0 +1,93 @@
+<p align="center">
+  <img src="assets/betelgeuse.svg" width="96" height="96" alt="Betelgeuse icon" />
+</p>
+
+# Betelgeuse
+
+**Betelgeuse** is a fast, lightweight, zero-browser **native Rust PDF & EPUB reader** built for **sensitive eyes**, deep technical reading, and **bilingual English ↔ Persian study**.
+
+No Electron. No WebView. No Node.js. Just a single native Rust binary (`eframe`/`egui` + Poppler + embedded Noto Sans & Vazirmatn fonts).
+
+---
+
+## Highlights
+
+- **Eye-Care Suite (20 Themes + 7 Sensitive-Eye Presets):**
+  - Matte Sage, Warm Kindle Paper, Matte E-Ink Gray, Velvet Dark (Zero Halation), Gruvbox Warm Dark, Solarized Deep Teal, Mocha Velvet, Graphite Ink, Midnight Pine, Indigo Night, Candlelight (No Blue), Original Colors, and more.
+  - **Auto Best View (Smart Detect):** Reads your Linux laptop's screen backlight (`/sys/class/backlight`), local time of day, and the current PDF page's scan/vector histogram to pick the gentlest, sharpest reading view automatically.
+  - Live **Brightness**, **Blue-Light Warmth Shield**, **Dark-Room Dimmer**, **Text Contrast**, **Ink Boldness**, **Smooth Print / Scan Sharpen**, **Calm Colors**, **Auto-Crop Margins**, **Reading Ruler**, **Focus Spotlight**, **20-20-20 Eye-Rest Timer**, and **Automatic Day/Night Schedule**.
+- **Razor-Sharp Rendering & True Multiply Highlights:**
+  - Full HiDPI Poppler FreeType rendering with GPU trilinear mipmapping.
+  - Smooth continuous scrolling, Single Page, and Two-Page side-by-side spreads, plus `Ctrl + Wheel` zoom and middle-click / `Space + Drag` panning.
+  - Direct click-drag PDF text selection, `Ctrl+C` copy, clickable internal cross-references (`Alt+Left` / `Alt+Right` jump history), and **true Multiply highlight blending** (black text stays 100% jet-black under highlights; dark themes preserve bright ink).
+- **Reflowable Native EPUB Support:**
+  - Pure-Rust ZIP + XHTML chapter parsing with adjustable typography, wrapped code blocks, TOC hierarchy, highlights, and bookmarks.
+- **Built-In Persian RTL Translation & Study Workspace:**
+  - Pure-Rust Persian contextual shaper and RTL BiDi renderer with embedded **Vazirmatn** font.
+  - **50/50 Bilingual Split View** synced to your active page or chapter.
+  - Supports **LibreTranslate** (`http://127.0.0.1:5000`, zero-LLM offline) and any **OpenAI-compatible local/LAN server** (`http://127.0.0.1:11434/v1` for Ollama, llama.cpp, LM Studio, etc.), plus background multi-page pre-translation.
+  - Instant offline EN → FA CS glossary, **One-Click Vocabulary Saver** with **Anki (`.tsv`)** & Markdown export, **Scanned PDF OCR** (`tesseract` or vision AI), and offline **Read Aloud TTS** (`piper` / `spd-say` / `espeak-ng`).
+- **Multi-Book Tabs, Bookshelf & Full Study Backup:**
+  - Open multiple PDF/EPUB books in tabs with automatic session restore, cover-preview Bookshelf library, and one-click JSON backup & restore of all bookmarks, highlights, notes, translations, and vocabulary.
+
+---
+
+## Requirements (Linux)
+
+- Rust & Cargo (`rustc`, `cargo`)
+- `poppler-utils` (`pdfinfo`, `pdftoppm`, `pdftotext`, `pdftohtml`)
+- Optional:
+  - `tesseract` for local scanned-PDF OCR
+  - `espeak-ng`, `speech-dispatcher` (`spd-say`), or `piper` for Read Aloud TTS
+  - A local `LibreTranslate` or `Ollama` / `llama-server` instance for AI translation
+
+No dedicated GPU is required — works on integrated Intel/AMD graphics or software OpenGL (`LIBGL_ALWAYS_SOFTWARE=1`).
+
+---
+
+## Build & Install
+
+```bash
+# Run tests
+cargo test
+
+# Build optimized release binary
+cargo build --release
+
+# Install ~/.local/bin/betelgeuse and desktop launcher ("Open With -> Betelgeuse")
+./install.sh
+```
+
+Launch from terminal:
+
+```bash
+betelgeuse /path/to/book.pdf
+betelgeuse /path/to/book.epub
+```
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| --- | --- |
+| `j` / `k` | Smooth scroll down / up |
+| `Space` / `Shift+Space` | Page down / up |
+| `g` / `Shift+G` | First page / last page |
+| `Left` / `Right` / `PgUp` / `PgDn` | Previous / next page or chapter |
+| `Alt+Left` / `Alt+Right` | Jump history back / forward |
+| `Ctrl+Scroll` / `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / Fit Width |
+| `Middle-Drag` or `Space+Drag` | Pan zoomed page |
+| `Ctrl+F` or `/` | Find in book |
+| `Ctrl+B` | Toggle Contents / Thumbnails / Bookmarks sidebar |
+| `D` | Toggle Day / Night Eye-Care preset |
+| `Z` | Toggle distraction-free Zen mode |
+| `F` | Toggle Fullscreen |
+| `Ctrl+Tab` / `Ctrl+W` | Switch / close book tabs |
+| `Ctrl+C` | Copy selected PDF/EPUB text |
+
+---
+
+## License
+
+MIT License — see [LICENSE](LICENSE). Embedded Noto Sans and Vazirmatn fonts are licensed under the SIL Open Font License 1.1 (`assets/fonts/OFL-NOTICE.txt`).

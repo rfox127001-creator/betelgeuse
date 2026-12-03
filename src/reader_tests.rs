@@ -1,0 +1,746 @@
+use super::*;
+use crate::reader_canvas::{single_word, slot_index, spread_pages};
+
+#[test]
+fn embedded_fonts_rasterize_ascii_and_shaped_persian() {
+    let ctx = egui::Context::default();
+    install_ui_and_persian_fonts(&ctx);
+
+    let mut definitions = egui::FontDefinitions::default();
+    let _ = ctx.run(egui::RawInput::default(), |ctx| {
+        definitions = ctx.fonts(|fonts| fonts.lock().fonts.definitions().clone());
+    });
+    let defaults = egui::FontDefinitions::default();
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        let registered = &definitions.families[&family];
+        assert_eq!(&registered[..2], ["NotoSans", "Vazirmatn"]);
+        assert_eq!(&registered[2..], defaults.families[&family]);
+    }
+
+    let ascii: String = (' '..='~').collect();
+    let persian = persian_bidi::reorder_line_for_egui("سلام، می‌شود");
+    for form in ['\u{FEE3}', '\u{FBFD}', '\u{FEFC}'] {
+        assert!(
+            persian.contains(form),
+            "shaper omitted U+{:04X}",
+            form as u32
+        );
+    }
+
+    // Test each face by itself so egui's fallback cannot supply a missing glyph.
+    for (name, samples) in [
+        ("NotoSans", &[ascii.as_str()][..]),
+        ("Vazirmatn", &[ascii.as_str(), persian.as_str()][..]),
+    ] {
+        let bytes = definitions.font_data[name].font.as_ref();
+        assert!(bytes.len() >= 12, "{name} has a truncated font header");
+        assert!(matches!(&bytes[..4], b"\0\x01\0\0" | b"OTTO"));
+
+        let family = egui::FontFamily::Name(name.into());
+        definitions
+            .families
+            .insert(family.clone(), vec![name.to_owned()]);
+        let font_id = egui::FontId::new(24.0, family);
+        ctx.set_fonts(definitions.clone());
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.fonts(|fonts| {
+                for &sample in samples {
+                    {
+                        let mut font_cache = fonts.lock();
+                        let characters = font_cache.fonts.font(&font_id).characters();
+                        for ch in sample.chars() {
+                            assert!(
+                                characters.contains_key(&ch),
+                                "{name} lacks U+{:04X}",
+                                ch as u32
+                            );
+                        }
+                    }
+                    let text = fonts.layout_no_wrap(
+                        sample.to_owned(),
+                        font_id.clone(),
+                        egui::Color32::WHITE,
+                    );
+                    for glyph in &text.rows[0].glyphs {
+                        assert!(glyph.advance_width > 0.0, "{name}: {}", glyph.chr);
+                        assert!(
+                            glyph.chr.is_whitespace() || !glyph.uv_rect.is_nothing(),
+                            "{name}: {} has no rasterized glyph",
+                            glyph.chr
+                        );
+                    }
+                }
+            });
+        });
+    }
+}
+
+#[test]
+fn pairs_even_and_odd_pages_and_keeps_an_unpaired_last_page() {
+    assert_eq!(spread_pages(1, 8), 1..=2);
+    assert_eq!(spread_pages(2, 8), 1..=2);
+    assert_eq!(spread_pages(4, 8), 3..=4);
+    assert_eq!(spread_pages(8, 8), 7..=8);
+    assert_eq!(spread_pages(5, 5), 5..=5);
+    assert_eq!(spread_pages(1, 1), 1..=1);
+}
+
+#[test]
+fn finds_slots_and_normalizes_only_single_word_selections() {
+    let tops = [0.0, 150.0, 410.0, 700.0];
+    assert_eq!(slot_index(&tops, 149.0), 0);
+    assert_eq!(slot_index(&tops, 150.0), 1);
+    assert_eq!(slot_index(&tops, 700.0), 2);
+    assert_eq!(single_word("  (pointer), "), Some("pointer"));
+    assert_eq!(single_word("foo_bar"), Some("foo_bar"));
+    assert_eq!(single_word("two words"), None);
+    assert_eq!(single_word("…"), None);
+}
+
+struct ReaderTest {
+    ctx: egui::Context,
+    app: SmartPdfReaderApp,
+    state_path: PathBuf,
+    time: f64,
+}
+
+impl ReaderTest {
+    fn new(name: &str, two_page: bool) -> Self {
+        let ctx = egui::Context::default();
+        let state_path = std::env::temp_dir().join(format!(
+            "betelgeuse-test-{}-{name}.json",
+            std::process::id()
+        ));
+        let mut app = SmartPdfReaderApp::with_state(
+            &ctx,
+            AppState {
+                two_page,
+                continuous_scroll: false,
+                toc_open: false,
+                ..AppState::default()
+            },
+            state_path.clone(),
+        );
+        app.side_open = false;
+        app.tabs[app.active_tab].current_book = Some(PathBuf::from("test.pdf"));
+        app.tabs[app.active_tab].page_count = 2;
+        app.tabs[app.active_tab]
+            .in_flight_renders
+            .extend([(10, 0), (11, 0), (12, 0)]);
+        app.tabs[app.active_tab].page_text_for_page = 2;
+        for (page, term) in [(1, "memory"), (2, "pointer")] {
+            app.tabs[app.active_tab].word_cache.insert(
+                page,
+                vec![
+                    WordBox {
+                        text: term.to_owned(),
+                        x0: 0.10,
+                        y0: 0.10,
+                        x1: 0.20,
+                        y1: 0.14,
+                        continuations: Vec::new(),
+                    },
+                    WordBox {
+                        text: "buffer".to_owned(),
+                        x0: 0.10,
+                        y0: 0.18,
+                        x1: 0.20,
+                        y1: 0.22,
+                        continuations: Vec::new(),
+                    },
+                ],
+            );
+            app.tabs[app.active_tab].raw_cache.insert(
+                (page, 640),
+                RawRenderedPage {
+                    width: 8,
+                    height: 10,
+                    rgba: vec![255; 8 * 10 * 4],
+                    crop: CropBounds::default(),
+                },
+            );
+            app.tabs[app.active_tab].page_aspects.insert(page, 1.25);
+        }
+        Self {
+            ctx,
+            app,
+            state_path,
+            time: 0.0,
+        }
+    }
+
+    fn frame(&mut self, events: Vec<egui::Event>, modifiers: egui::Modifiers) -> egui::FullOutput {
+        self.time += 0.05;
+        self.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1360.0, 640.0))),
+                time: Some(self.time),
+                events,
+                modifiers,
+                ..Default::default()
+            },
+            |ctx| {
+                self.app.handle_reading_shortcuts(ctx);
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        self.app.draw_canvas(ctx, ui, EyeTone::SepiaBook.palette());
+                    });
+                self.app.draw_selection_popup(ctx);
+            },
+        )
+    }
+
+    fn mouse(&mut self, pos: Pos2, button: egui::PointerButton, pressed: bool) {
+        self.frame(
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            egui::Modifiers::NONE,
+        );
+    }
+}
+
+impl Drop for ReaderTest {
+    fn drop(&mut self) {
+        // Flush the test state before removing the isolated file.
+        let replacement = StateWriter::new(self.state_path.clone(), |_, _| {});
+        drop(std::mem::replace(&mut self.app.state_writer, replacement));
+        let _ = std::fs::remove_file(&self.state_path);
+    }
+}
+
+#[test]
+fn selects_words_on_both_pages_and_keeps_popup_in_zen() {
+    let mut test = ReaderTest::new("selection", true);
+    let primary = egui::PointerButton::Primary;
+    let none = egui::Modifiers::NONE;
+    test.frame(vec![], none);
+    test.frame(vec![], none);
+
+    let left = Pos2::new(106.0, 110.0);
+    let right = Pos2::new(785.0, 110.0);
+    for _ in 0..2 {
+        test.mouse(right, primary, true);
+        test.mouse(right, primary, false);
+    }
+    let popup = test.app.tabs[test.app.active_tab]
+        .selection_popup
+        .as_ref()
+        .unwrap();
+    assert_eq!(popup.text, "pointer");
+    assert_eq!(test.app.tabs[test.app.active_tab].page, 2);
+    assert!(!test.app.side_open);
+    assert!(!test.app.state.toc_open);
+
+    test.mouse(left, primary, true);
+    let end = Pos2::new(left.x, 170.0);
+    test.frame(vec![egui::Event::PointerMoved(end)], none);
+    test.mouse(end, primary, false);
+    assert_eq!(
+        test.app.tabs[test.app.active_tab]
+            .selection_popup
+            .as_ref()
+            .unwrap()
+            .text,
+        "memory buffer"
+    );
+    assert_eq!(test.app.tabs[test.app.active_tab].page, 1);
+
+    let output = test.frame(vec![egui::Event::Copy], egui::Modifiers::CTRL);
+    assert_eq!(output.platform_output.copied_text, "memory buffer");
+}
+
+#[test]
+fn ctrl_wheel_and_both_pan_gestures_move_the_reader_without_selecting() {
+    let mut test = ReaderTest::new("gestures", false);
+    let none = egui::Modifiers::NONE;
+    let center = Pos2::new(680.0, 300.0);
+    test.frame(vec![], none);
+    test.frame(vec![egui::Event::PointerMoved(center)], none);
+    test.frame(
+        vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 3.0),
+            modifiers: egui::Modifiers::CTRL,
+        }],
+        egui::Modifiers::CTRL,
+    );
+    for _ in 0..10 {
+        test.frame(vec![], none);
+    }
+    assert!(!test.app.state.fit_width);
+    assert!(
+        test.app.tabs[test.app.active_tab].zoom_percent > 178.0
+            && test.app.tabs[test.app.active_tab].zoom_percent <= ZOOM_MAX
+    );
+
+    let start = test.app.tabs[test.app.active_tab].canvas_offset;
+    test.mouse(center, egui::PointerButton::Middle, true);
+    let after_middle = center - Vec2::new(35.0, 52.0);
+    test.frame(vec![egui::Event::PointerMoved(after_middle)], none);
+    test.mouse(after_middle, egui::PointerButton::Middle, false);
+    assert!(test.app.tabs[test.app.active_tab].canvas_offset.x >= start.x + 34.0);
+    assert!(test.app.tabs[test.app.active_tab].canvas_offset.y >= start.y + 51.0);
+
+    test.frame(
+        vec![egui::Event::Key {
+            key: egui::Key::Space,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: none,
+        }],
+        none,
+    );
+    let start = test.app.tabs[test.app.active_tab].canvas_offset;
+    test.mouse(center, egui::PointerButton::Primary, true);
+    let after_space = center - Vec2::new(44.0, 60.0);
+    test.frame(vec![egui::Event::PointerMoved(after_space)], none);
+    test.mouse(after_space, egui::PointerButton::Primary, false);
+    assert!(test.app.tabs[test.app.active_tab].canvas_offset.x >= start.x + 43.0);
+    assert!(test.app.tabs[test.app.active_tab].canvas_offset.y >= start.y + 59.0);
+    assert!(test.app.tabs[test.app.active_tab].text_selection.is_none());
+    assert!(test.app.tabs[test.app.active_tab].selection_popup.is_none());
+}
+
+#[test]
+fn queue_checkpoints_follow_the_original_book_and_survive_restart() {
+    let mut test = ReaderTest::new("queue", false);
+    let key = "original.pdf".to_owned();
+    test.app.translation_queue = Some(TranslationQueue {
+        key: key.clone(),
+        cancelled: Arc::new(AtomicBool::new(false)),
+        total: 2,
+        done: 0,
+        saved: 0,
+        save_error: None,
+        pending_saves: 0,
+        finished: None,
+    });
+    test.app
+        .update_translation_queue(QueueUpdate::Page(2, Some("نخست".to_owned())));
+    test.app.state.toc_open = true;
+    test.app.save_state();
+    test.app
+        .update_translation_queue(QueueUpdate::Page(3, Some("دوم".to_owned())));
+    test.app.update_translation_queue(QueueUpdate::Finished {
+        cancelled: false,
+        error: None,
+    });
+    assert_eq!(test.app.tabs[test.app.active_tab].translation_output, "");
+    // Wait for the two asynchronous checkpoints, then deliver the acknowledgements
+    // to the normal UI handler. The worker writes the intermediate snapshot first.
+    test.app.finish_translation_queue();
+    assert!(test.app.translation_queue.is_some());
+    let mut checkpoints = Vec::new();
+    let mut events = Vec::new();
+    for _ in 0..2 {
+        let ev = test.app.bg_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let BgEvent::QueuePageSaved(page, result) = &ev else {
+            panic!("Expected a checkpoint")
+        };
+        assert!(result.is_ok());
+        checkpoints.push(*page);
+        events.push(ev);
+    }
+    assert_eq!(checkpoints, [2, 3]);
+    for event in events {
+        test.app.bg_tx.send(event).unwrap();
+    }
+    test.app.poll_background(&test.ctx);
+    assert!(test.app.translation_queue.is_none());
+    let json = std::fs::read_to_string(&test.state_path).unwrap();
+    let state: AppState = serde_json::from_str(&json).unwrap();
+    assert_eq!(state.books[&key].translations[&2], "نخست");
+    assert_eq!(state.books[&key].translations[&3], "دوم");
+    assert!(state.toc_open);
+}
+
+#[test]
+fn pdf_reference_click_and_alt_arrows_follow_jump_history() {
+    let mut test = ReaderTest::new("jump-history", true);
+    test.app.tabs[test.app.active_tab].page = 2;
+    let words = test.app.tabs[test.app.active_tab]
+        .word_cache
+        .get_mut(&2)
+        .unwrap();
+    words[0].text = "page".to_owned();
+    words[1].text = "1".to_owned();
+    words[1].x0 = 0.22;
+    words[1].x1 = 0.25;
+    words[1].y0 = words[0].y0;
+    words[1].y1 = words[0].y1;
+    let none = egui::Modifiers::NONE;
+    test.frame(vec![], none);
+    test.frame(vec![], none);
+    let point = Pos2::new(785.0, 110.0);
+    test.mouse(point, egui::PointerButton::Primary, true);
+    test.mouse(point, egui::PointerButton::Primary, false);
+    assert_eq!(test.app.tabs[test.app.active_tab].page, 1);
+    assert_eq!(
+        test.app.tabs[test.app.active_tab].jump_history.back_stack,
+        [2]
+    );
+
+    let alt = egui::Modifiers::ALT;
+    let arrow = |key| egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: alt,
+    };
+    test.frame(vec![arrow(egui::Key::ArrowLeft)], alt);
+    assert_eq!(test.app.tabs[test.app.active_tab].page, 2);
+    assert_eq!(
+        test.app.tabs[test.app.active_tab]
+            .jump_history
+            .forward_stack,
+        [1]
+    );
+    test.frame(vec![arrow(egui::Key::ArrowRight)], alt);
+    assert_eq!(test.app.tabs[test.app.active_tab].page, 1);
+}
+
+#[test]
+fn highlights_reopen_the_note_and_resolve_only_intact_spans_in_the_crop() {
+    use crate::reader_canvas::span_screen_rects;
+    use crate::storage::WordSpan;
+
+    let mut test = ReaderTest::new("highlights", true);
+    let none = egui::Modifiers::NONE;
+    test.frame(vec![], none);
+    test.frame(vec![], none);
+    let start = Pos2::new(106.0, 110.0);
+    let end = Pos2::new(106.0, 170.0);
+    test.mouse(start, egui::PointerButton::Primary, true);
+    test.frame(vec![egui::Event::PointerMoved(end)], none);
+    test.mouse(end, egui::PointerButton::Primary, false);
+    test.app.save_selection_highlight(HighlightColor::Green);
+
+    let book = &test.app.state.books["test.pdf"];
+    let note = &book.notes[0];
+    assert_eq!(note.quote, "memory buffer");
+    assert_eq!(note.span, Some(WordSpan::new(0, 1)));
+    assert_eq!(note.color, HighlightColor::Green);
+    let restored: storage::BookState =
+        serde_json::from_str(&serde_json::to_string(book).unwrap()).unwrap();
+    assert_eq!(restored.notes[0].span, note.span);
+    let words = &test.app.tabs[test.app.active_tab].word_cache[&1];
+    let span = highlights::matching_span(note, words).unwrap();
+    let crop = CropBounds {
+        y0: 0.16,
+        ..CropBounds::default()
+    };
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
+    let marks: Vec<_> = span_screen_rects(words, span, rect, crop).collect();
+    assert_eq!(marks.len(), 1);
+    assert!((marks[0].min.y - 2.38).abs() < 0.02);
+    assert!(highlights::matching_span(note, &words[1..]).is_none());
+
+    test.time += 1.0;
+    test.frame(vec![], none);
+    test.mouse(start, egui::PointerButton::Primary, true);
+    test.mouse(start, egui::PointerButton::Primary, false);
+    assert_eq!(test.app.side_tab, SideTab::Notes);
+    assert_eq!(test.app.tabs[test.app.active_tab].focused_note, Some(0));
+    assert!(test.app.side_open);
+}
+
+struct ReaderUi {
+    ctx: egui::Context,
+    time: f64,
+    screen_size: Vec2,
+}
+
+impl ReaderUi {
+    fn new(ctx: egui::Context) -> Self {
+        Self {
+            ctx,
+            time: 0.0,
+            screen_size: Vec2::new(1360.0, 880.0),
+        }
+    }
+
+    fn frame(&mut self, app: &mut SmartPdfReaderApp, events: Vec<egui::Event>) -> egui::FullOutput {
+        self.time += 0.05;
+        self.ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen_size)),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            },
+            |ctx| app.draw_frame(ctx),
+        )
+    }
+
+    fn click(&mut self, app: &mut SmartPdfReaderApp, point: Pos2) -> egui::FullOutput {
+        let event = |pressed| egui::Event::PointerButton {
+            pos: point,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(app, vec![egui::Event::PointerMoved(point), event(true)]);
+        self.frame(app, vec![event(false)])
+    }
+}
+
+fn locate_label(output: &egui::FullOutput, label: &str) -> Option<Pos2> {
+    output.shapes.iter().find_map(|clipped| {
+        if let egui::Shape::Text(galley) = &clipped.shape {
+            (galley.galley.text() == label).then(|| galley.visual_bounding_rect().center())
+        } else {
+            None
+        }
+    })
+}
+
+#[test]
+fn compact_toolbar_keeps_navigation_visible_and_groups_book_actions() {
+    let mut test = ReaderTest::new("compact-toolbar", false);
+    let mut ui = ReaderUi::new(test.ctx.clone());
+    ui.screen_size.x = 500.0;
+    ui.frame(&mut test.app, vec![]);
+    let frame = ui.frame(&mut test.app, vec![]);
+    let contents = locate_label(&frame, "Contents").unwrap();
+    for label in ["Find", "View", "Split", "Study", "Tools"] {
+        let position = locate_label(&frame, label).unwrap();
+        assert!(
+            (position.y - contents.y).abs() < 6.0,
+            "{label}: {position:?}"
+        );
+    }
+    for label in ["Fullscreen", "Fit Width", "Listen", "Bookmark"] {
+        assert!(locate_label(&frame, label).is_none());
+    }
+
+    ui.click(&mut test.app, locate_label(&frame, "View").unwrap());
+    let frame = ui.frame(&mut test.app, vec![]);
+    let two_page = locate_label(&frame, "Two-Page").unwrap();
+    let frame = ui.click(&mut test.app, two_page);
+    assert_eq!(test.app.page_layout(), PageLayout::TwoPage);
+    ui.click(&mut test.app, locate_label(&frame, "Tools").unwrap());
+    let frame = ui.frame(&mut test.app, vec![]);
+    let bookmark = locate_label(&frame, "Bookmark").unwrap();
+    ui.click(&mut test.app, bookmark);
+    assert!(test.app.is_current_page_bookmarked());
+
+    test.app.tabs[0].epub = Some(Arc::new(epub::EpubBook {
+        title: "Sample EPUB".into(),
+        chapters: Vec::new(),
+        toc: Vec::new(),
+        total_words: 0,
+    }));
+    let frame = ui.frame(&mut test.app, vec![]);
+    ui.click(&mut test.app, locate_label(&frame, "View").unwrap());
+    let frame = ui.frame(&mut test.app, vec![]);
+    assert!(locate_label(&frame, "Text size").is_some());
+    assert!(locate_label(&frame, "Line spacing").is_some());
+    assert!(locate_label(&frame, "Two-Page").is_none());
+}
+
+#[test]
+fn long_contents_entries_keep_the_pdf_beside_the_sidebar() {
+    let mut test = ReaderTest::new("contents-spacing", false);
+    test.app.state.toc_open = true;
+    test.app.select_layout(PageLayout::Continuous);
+    let tab = &mut test.app.tabs[0];
+    tab.fit_width = false;
+    tab.zoom_percent = 183.0;
+    let title =
+        "Advanced network programming and interoperability across mixed application deployments";
+    tab.toc_entries = vec![
+        TocEntry {
+            title: "Introduction".into(),
+            page: 1,
+            depth: 0,
+        },
+        TocEntry {
+            title: title.into(),
+            page: 2,
+            depth: 4,
+        },
+    ];
+    let mut ui = ReaderUi::new(test.ctx.clone());
+    ui.screen_size = Vec2::new(1920.0, 1000.0);
+    ui.frame(&mut test.app, vec![]);
+    let frame = ui.frame(&mut test.app, vec![]);
+    assert!(locate_label(&frame, title).is_none());
+    test.app.tabs[0].toc_filter = "mixed application".into();
+    let filtered = ui.frame(&mut test.app, vec![]);
+    assert!(locate_label(&filtered, title).is_some());
+    test.app.tabs[0].toc_filter.clear();
+    let collapsed = ui.frame(&mut test.app, vec![]);
+    assert!(locate_label(&collapsed, title).is_none());
+    let expander = collapsed
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "+" && text.pos.x < 45.0 => {
+                Some(text.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("chapter expander");
+    ui.click(&mut test.app, expander);
+    let frame = ui.frame(&mut test.app, vec![]);
+    let canvas_left = ui.ctx.available_rect().left();
+    assert!(
+        (240.0..=255.0).contains(&canvas_left),
+        "Contents reserved {canvas_left} points"
+    );
+
+    let page_frame = frame
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Rect(frame)
+                if frame.rect.width() > 1300.0 && frame.rect.height() > 1000.0 =>
+            {
+                Some(frame.rect)
+            }
+            _ => None,
+        })
+        .expect("PDF page frame");
+    assert!((3.0..=7.0).contains(&(page_frame.left() - canvas_left)));
+    let title_galley = frame
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == title => Some(text),
+            _ => None,
+        })
+        .expect("Long contents title");
+    assert!(title_galley.galley.elided);
+    assert!(frame.shapes.iter().any(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text() == "2" && text.pos.x > 200.0 && text.pos.x < canvas_left)
+    }));
+    ui.click(&mut test.app, title_galley.visual_bounding_rect().center());
+    assert_eq!(test.app.tabs[0].page, 2);
+}
+
+#[test]
+fn wide_pdf_fit_uses_the_canvas_and_keeps_a_slim_page_gap() {
+    let mut test = ReaderTest::new("wide-fit", false);
+    test.app.state.toc_open = true;
+    test.app.select_layout(PageLayout::Continuous);
+    test.app.tabs[0].fit_width = true;
+    test.app.tabs[0].page_aspects = [(1, 0.32), (2, 0.32)].into();
+    let mut ui = ReaderUi::new(test.ctx.clone());
+    ui.screen_size = Vec2::new(1920.0, 1400.0);
+    ui.frame(&mut test.app, vec![]);
+    let frame = ui.frame(&mut test.app, vec![]);
+    let canvas_left = ui.ctx.available_rect().left();
+    let page_frames: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Rect(frame)
+                if frame.rect.width() > 1600.0 && (500.0..560.0).contains(&frame.rect.height()) =>
+            {
+                Some(frame.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(page_frames.len(), 2);
+    for page in &page_frames {
+        assert!((3.0..=7.0).contains(&(page.left() - canvas_left)));
+        assert!((3.0..=7.0).contains(&(ui.screen_size.x - page.right())));
+    }
+    assert!((7.0..=9.0).contains(&(page_frames[1].top() - page_frames[0].bottom())));
+    assert_eq!(test.app.tabs[0].canvas_offset.x, 0.0);
+
+    let view = locate_label(&frame, "View").unwrap();
+    ui.click(&mut test.app, view);
+    let menu = ui.frame(&mut test.app, vec![]);
+    let original = locate_label(&menu, "Original Colors").unwrap();
+    ui.click(&mut test.app, original);
+    assert_eq!(test.app.state.eye_tone, EyeTone::OriginalColors);
+    assert!(test.app.current_eye_profile().tone.palette().is_dark);
+}
+
+#[test]
+fn toolbar_toggle_opens_the_split_and_divider_can_be_dragged() {
+    let mut test = ReaderTest::new("split-toolbar", false);
+    let mut ui = ReaderUi::new(test.ctx.clone());
+    let _ = ui.frame(&mut test.app, vec![]);
+    let frame = ui.frame(&mut test.app, vec![]);
+    let toggle = locate_label(&frame, "Bilingual Split").unwrap();
+    let frame = ui.click(&mut test.app, toggle);
+    let original = locate_label(&frame, "Persian").expect("Right reading pane");
+    assert!(test.app.tabs[0].bilingual_split);
+    let start = Pos2::new(680.0, 400.0);
+    let end = start + Vec2::new(100.0, 0.0);
+    let pointer = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    ui.frame(
+        &mut test.app,
+        vec![egui::Event::PointerMoved(start), pointer(start, true)],
+    );
+    ui.frame(&mut test.app, vec![egui::Event::PointerMoved(end)]);
+    let frame = ui.frame(&mut test.app, vec![pointer(end, false)]);
+    assert!(test.app.tabs[0].bilingual_fraction > 0.55);
+    assert!(locate_label(&frame, "Persian").unwrap().x > original.x + 50.0);
+}
+
+#[test]
+fn original_colors_keeps_the_study_panel_compact_and_exposes_pdf_geometry_controls() {
+    let mut test = ReaderTest::new("original-colors-study-panel", false);
+    test.app.side_open = true;
+    test.app.side_tab = SideTab::EyeCare;
+    test.app.state.eye_tone = EyeTone::OriginalColors;
+    test.app.state.brightness_pct = 75;
+    test.app.state.warmth_pct = 26;
+    let mut ui = ReaderUi::new(test.ctx.clone());
+    ui.screen_size = Vec2::new(1920.0, 1040.0);
+    let _ = ui.ctx.run(
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, ui.screen_size)),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::SidePanel::right("study_panel")
+                .exact_width(620.0)
+                .show(ctx, |_| {});
+        },
+    );
+    ui.frame(&mut test.app, vec![]);
+    let frame = ui.frame(&mut test.app, vec![]);
+    let panel_width = ui.screen_size.x - ui.ctx.available_rect().right();
+    assert!((270.0..=440.0).contains(&panel_width), "{panel_width}");
+    assert!(locate_label(&frame, "Brightness").is_some());
+    assert!(locate_label(&frame, "HiDPI supersampling").is_some());
+    let crop = locate_label(&frame, "Crop PDF margins").unwrap();
+    assert!(locate_label(&frame, "Text contrast").is_none());
+    assert!(locate_label(&frame, "Blue-light warmth").is_none());
+    ui.click(&mut test.app, crop);
+    assert!(test.app.state.auto_crop_margins);
+
+    let frame = ui.frame(&mut test.app, vec![]);
+    ui.click(&mut test.app, locate_label(&frame, "Sage").unwrap());
+    let frame = ui.frame(&mut test.app, vec![]);
+    assert_eq!(test.app.state.eye_tone, EyeTone::SageEyeRest);
+    assert_eq!(test.app.state.warmth_pct, 26);
+    assert_eq!(test.app.current_eye_profile().brightness_pct, 75);
+    assert!(locate_label(&frame, "Text contrast").is_some());
+    assert!(locate_label(&frame, "Blue-light warmth").is_some());
+    assert!(ui.screen_size.x - ui.ctx.available_rect().right() <= 440.0);
+    ui.click(&mut test.app, locate_label(&frame, "Reset").unwrap());
+    assert_eq!(test.app.state.brightness_pct, 100);
+}
