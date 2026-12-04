@@ -32,16 +32,19 @@ No Electron. No WebView. No Node.js. Just a single native Rust binary (`eframe`/
 
 ---
 
-## Requirements (Linux)
+## Requirements (Linux, Windows & macOS)
 
-- Rust & Cargo (`rustc`, `cargo`)
-- `poppler-utils` (`pdfinfo`, `pdftoppm`, `pdftotext`, `pdftohtml`)
-- Optional:
+- **Poppler** (`pdfinfo`, `pdftoppm`, `pdftotext`, `pdftohtml`) on `PATH` for PDF rendering (EPUB reading works with zero external tools):
+  - **Linux:** `sudo apt install poppler-utils` / `sudo dnf install poppler-utils`
+  - **macOS:** `brew install poppler`
+  - **Windows:** Install Poppler for Windows (`winget install oschwartz10612.Poppler` or add its `bin/` folder to `PATH`)
+- **To build from source:** Rust & Cargo (`rustc`, `cargo`)
+- **Optional:**
   - `tesseract` for local scanned-PDF OCR
-  - `espeak-ng`, `speech-dispatcher` (`spd-say`), or `piper` for Read Aloud TTS
+  - `espeak-ng`, `speech-dispatcher` (`spd-say`), or `piper` for Read Aloud TTS (Linux)
   - A local `LibreTranslate` or `Ollama` / `llama-server` instance for AI translation
 
-No dedicated GPU is required — works on integrated Intel/AMD graphics or software OpenGL (`LIBGL_ALWAYS_SOFTWARE=1`).
+No dedicated GPU is required — works on integrated Intel/AMD graphics, Apple Silicon, or software OpenGL (`LIBGL_ALWAYS_SOFTWARE=1`).
 
 ---
 

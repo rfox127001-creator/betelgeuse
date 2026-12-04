@@ -368,6 +368,7 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[test]
     fn changing_pages_kills_and_reaps_the_speech_child() {
         let scratch = tempfile::tempdir().unwrap();
