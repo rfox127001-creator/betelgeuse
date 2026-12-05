@@ -1,6 +1,19 @@
 use std::path::Path;
 use std::process::Command;
 
+pub(crate) fn poppler_command(tool: &str) -> Command {
+    #[cfg(windows)]
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("poppler/Library/bin").join(format!("{tool}.exe"));
+            if bundled.is_file() {
+                return Command::new(bundled);
+            }
+        }
+    }
+    Command::new(tool)
+}
+
 #[derive(Debug, Clone)]
 pub struct PdfMetadata {
     pub title: String,
@@ -67,10 +80,10 @@ impl WordBox {
 
 /// Reads PDF title, total page count, and page aspect ratio using native Poppler `pdfinfo`.
 pub fn inspect_pdf(path: &Path) -> Result<PdfMetadata, String> {
-    let output = Command::new("pdfinfo")
+    let output = poppler_command("pdfinfo")
         .arg(path)
         .output()
-        .map_err(|e| format!("Failed to run `pdfinfo` (install poppler-utils): {e}"))?;
+        .map_err(|e| format!("Failed to run `pdfinfo` (check your Poppler installation): {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -118,7 +131,7 @@ pub fn inspect_pdf(path: &Path) -> Result<PdfMetadata, String> {
 
 /// Extracts the PDF's embedded Table of Contents (bookmarks/outline) via native Poppler `pdftohtml -xml`.
 pub fn extract_toc(path: &Path) -> Vec<TocEntry> {
-    let output = Command::new("pdftohtml")
+    let output = poppler_command("pdftohtml")
         .args(["-xml", "-i", "-q", "-f", "1", "-l", "1", "-stdout"])
         .arg(path)
         .output();
@@ -220,7 +233,7 @@ fn parse_attr_f32(tag: &str, attr: &str) -> Option<f32> {
 /// Extracts every word and its exact normalized bounding box on a 1-based PDF page
 /// via native Poppler `pdftotext -bbox-layout`, enabling direct click-drag selection and Ctrl+C copy.
 pub fn extract_page_words(path: &Path, page: usize) -> Vec<WordBox> {
-    let output = Command::new("pdftotext")
+    let output = poppler_command("pdftotext")
         .args([
             "-bbox-layout",
             "-cropbox",
@@ -388,7 +401,7 @@ fn render_pdf_at_width(path: &Path, page: usize, render_w: u32) -> Result<RawRen
 }
 
 pub(crate) fn render_pdf_png(path: &Path, page: usize, render_w: u32) -> Result<Vec<u8>, String> {
-    let output = Command::new("pdftoppm")
+    let output = poppler_command("pdftoppm")
         .args([
             "-png",
             "-scale-to-x",
@@ -412,7 +425,7 @@ pub(crate) fn render_pdf_png(path: &Path, page: usize, render_w: u32) -> Result<
         ])
         .arg(path)
         .output()
-        .map_err(|e| format!("Failed to run `pdftoppm` (install poppler-utils): {e}"))?;
+        .map_err(|e| format!("Failed to run `pdftoppm` (check your Poppler installation): {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -504,7 +517,7 @@ pub fn auto_crop_margins(page: &RawRenderedPage) -> RawRenderedPage {
 
 /// Extracts selectable text for one 1-based PDF page via native Poppler `pdftotext`.
 pub fn extract_page_text(path: &Path, page: usize) -> Result<String, String> {
-    let output = Command::new("pdftotext")
+    let output = poppler_command("pdftotext")
         .args([
             "-f",
             &page.to_string(),
@@ -531,7 +544,7 @@ pub fn search_pdf_pages(path: &Path, query: &str) -> Result<Vec<usize>, String> 
     if needle.is_empty() {
         return Ok(Vec::new());
     }
-    let output = Command::new("pdftotext")
+    let output = poppler_command("pdftotext")
         .args(["-enc", "UTF-8"])
         .arg(path)
         .arg("-")
@@ -555,6 +568,29 @@ pub fn search_pdf_pages(path: &Path, query: &str) -> Result<Vec<usize>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run beside the installed reader during Windows release verification"]
+    fn opens_pdf_with_installed_tools() {
+        let scratch = tempfile::tempdir().unwrap();
+        let pdf = scratch.path().join("first book.pdf");
+        std::fs::write(
+            &pdf,
+            include_bytes!("../tests/fixtures/one-page.pdf.fixture"),
+        )
+        .unwrap();
+        assert_eq!(inspect_pdf(&pdf).unwrap().page_count, 1);
+        assert!(extract_page_text(&pdf, 1).unwrap().contains("Betelgeuse"));
+        assert_eq!(render_pdf_thumbnail(&pdf, 1).unwrap().width, 180);
+        let xml = poppler_command("pdftohtml")
+            .args(["-xml", "-i", "-stdout"])
+            .arg(pdf)
+            .output()
+            .unwrap();
+        assert!(xml.status.success());
+        assert!(String::from_utf8_lossy(&xml.stdout).contains("<pdf2xml"));
+    }
 
     #[test]
     fn resized_page_retains_crop_and_aspect_ratio() {
