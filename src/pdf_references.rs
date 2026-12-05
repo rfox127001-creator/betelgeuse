@@ -1,9 +1,8 @@
 use quick_xml::events::Event;
 use quick_xml::{Reader, XmlVersion};
 use std::path::Path;
-use std::process::Command;
 
-use crate::pdf_engine::{TocEntry, WordBox};
+use crate::pdf_engine::{poppler_command, TocEntry, WordBox};
 use crate::storage::WordSpan;
 
 pub struct PageReference {
@@ -18,7 +17,7 @@ pub struct AnnotatedLink {
 
 pub fn extract_annotations(path: &Path, page: usize, count: usize) -> Vec<AnnotatedLink> {
     let number = page.to_string();
-    let output = Command::new("pdftohtml")
+    let output = poppler_command("pdftohtml")
         .args(["-xml", "-i", "-q", "-f", &number, "-l", &number, "-stdout"])
         .arg(path)
         .output();

@@ -34,10 +34,10 @@ No Electron. No WebView. No Node.js. Just a single native Rust binary (`eframe`/
 
 ## Requirements (Linux, Windows & macOS)
 
-- **Poppler** (`pdfinfo`, `pdftoppm`, `pdftotext`, `pdftohtml`) on `PATH` for PDF rendering (EPUB reading works with zero external tools):
+- **Poppler** supplies the PDF tools (`pdfinfo`, `pdftoppm`, `pdftotext`, `pdftohtml`). EPUB reading works without external tools.
   - **Linux:** `sudo apt install poppler-utils` / `sudo dnf install poppler-utils`
   - **macOS:** `brew install poppler`
-  - **Windows:** Install Poppler for Windows (`winget install oschwartz10612.Poppler` or add its `bin/` folder to `PATH`)
+  - **Windows source builds and older releases:** Install Poppler for Windows (`winget install oschwartz10612.Poppler` or add its `bin/` folder to `PATH`)
 - **To build from source:** Rust & Cargo (`rustc`, `cargo`)
 - **Optional:**
   - `tesseract` for local scanned-PDF OCR
@@ -48,6 +48,14 @@ No dedicated GPU is required — works on integrated Intel/AMD graphics, Apple S
 
 ---
 
+## Run on Windows
+
+Run `betelgeuse-windows-x86_64-setup.exe` from the release. The installer includes the reader, PDF tools, and their runtime libraries. Open Betelgeuse from the Start menu and choose a PDF or EPUB. Installation works offline with a standard user account.
+
+For a portable copy, extract the entire `betelgeuse-windows-x86_64.zip` and open `betelgeuse.exe`.
+
+To run from a source checkout in PowerShell, install Rust and the PDF tools listed above, then run `cargo run --release --locked`.
+
 ## Build & Install
 
 ```bash
@@ -57,7 +65,7 @@ cargo test
 # Build optimized release binary
 cargo build --release
 
-# Install ~/.local/bin/betelgeuse and desktop launcher ("Open With -> Betelgeuse")
+# Linux only: install ~/.local/bin/betelgeuse and desktop launcher ("Open With -> Betelgeuse")
 ./install.sh
 ```
 

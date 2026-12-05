@@ -82,7 +82,55 @@ jobs:
           Copy-Item target/release/betelgeuse.exe dist/betelgeuse/
           Copy-Item README.md, LICENSE dist/betelgeuse/
           Copy-Item assets/betelgeuse.svg, assets/betelgeuse.png dist/betelgeuse/assets/
+          $download = Join-Path $env:RUNNER_TEMP 'poppler-download'
+          winget download --id oschwartz10612.Poppler --exact --source winget --architecture x64 --download-directory $download --accept-source-agreements --accept-package-agreements --disable-interactivity
+          if ($LASTEXITCODE -ne 0) { throw "WinGet could not download Poppler" }
+          $zips = @(Get-ChildItem $download -Recurse -Filter '*.zip')
+          if ($zips.Count -ne 1) { throw "Expected one Poppler ZIP from WinGet" }
+          $unpacked = Join-Path $env:RUNNER_TEMP 'poppler-unpacked'
+          Expand-Archive $zips[0].FullName $unpacked
+          $info = @(Get-ChildItem $unpacked -Recurse -Filter 'pdfinfo.exe')
+          if ($info.Count -ne 1) { throw "Expected one pdfinfo.exe in the Poppler distribution" }
+          # Preserve the upstream bin, data, and license files together.
+          Copy-Item $info[0].Directory.Parent.Parent.FullName dist/betelgeuse/poppler -Recurse
+          # Ship the MSVC runtime beside each process that can load it.
+          $vswhere = "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crt = Get-ChildItem "$vs/VC/Redist/MSVC/*/x64/Microsoft.VC*.CRT" -Directory |
+            Sort-Object { [version]$_.Parent.Parent.Name } -Descending | Select-Object -First 1
+          if (!$crt) { throw "MSVC redistributable not found" }
+          foreach ($dest in 'dist/betelgeuse', 'dist/betelgeuse/poppler/Library/bin') {
+            Copy-Item "$($crt.FullName)/*.dll" $dest -Force
+          }
           Compress-Archive -Path dist/betelgeuse/* -DestinationPath "${{ matrix.archive }}" -Force
+
+      - name: Build per-user Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $version = $env:GITHUB_REF_NAME -replace '^v', '' }
+          & "${env:ProgramFiles(x86)}/Inno Setup 6/ISCC.exe" "/DAppVersion=$version" packaging/windows/betelgeuse.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer compilation failed" }
+
+      - name: Verify offline Windows installation and PDF support
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $unpacked = Join-Path $env:RUNNER_TEMP 'Betelgeuse release check'
+          $setup = Start-Process ./betelgeuse-windows-x86_64-setup.exe -Wait -PassThru -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$unpacked`"")
+          if ($setup.ExitCode -ne 0) { throw "Installation failed: $($setup.ExitCode)" }
+          if (!(Test-Path "$unpacked/betelgeuse.exe" -PathType Leaf)) { throw "Missing reader executable" }
+          $build = cargo test --locked --no-run --message-format=json
+          if ($LASTEXITCODE -ne 0) { throw "Could not build installer test" }
+          $test = $build | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.target.name -eq 'betelgeuse' -and $_.profile.test -and $_.executable }
+          if (@($test).Count -ne 1) { throw "Expected the reader test executable" }
+          Copy-Item $test.executable "$unpacked/installer-test.exe"
+          Set-Location $env:RUNNER_TEMP
+          $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"
+          & "$unpacked/installer-test.exe" --ignored --exact pdf_engine::tests::opens_pdf_with_installed_tools
+          if ($LASTEXITCODE -ne 0) { throw "Installed reader PDF test failed" }
 
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
@@ -90,6 +138,7 @@ jobs:
           name: ${{ matrix.target_name }}
           path: |
             ${{ matrix.archive }}
+            ${{ runner.os == 'Windows' && 'betelgeuse-windows-x86_64-setup.exe' || '' }}
 
   publish:
     name: Publish GitHub Release
