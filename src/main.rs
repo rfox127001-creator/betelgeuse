@@ -16,6 +16,7 @@ mod ocr;
 mod pdf_engine;
 mod pdf_references;
 mod persian_bidi;
+mod piper;
 mod process;
 mod reader_canvas;
 mod reading_progress;
@@ -134,6 +135,7 @@ enum BgEvent {
     },
     Queue(QueueUpdate),
     AiSetup(ai_setup::AiSetupEvent),
+    VoiceInstalled(Result<(), String>),
     QueuePageSaved(usize, std::io::Result<()>),
     SearchDone {
         document_id: u64,
@@ -188,6 +190,9 @@ struct SmartPdfReaderApp {
     active_tab: usize,
     next_document_id: u64,
     read_aloud: tts::ReadAloud,
+    listening_to_book: bool,
+    installing_voice: bool,
+    persian_voice: Option<bool>,
     ocr_tool: Option<PathBuf>,
     ocr_jobs: HashSet<(PathBuf, usize)>,
     render_jobs: usize,
@@ -274,6 +279,9 @@ impl SmartPdfReaderApp {
             active_tab: 0,
             next_document_id: 0,
             read_aloud: tts::ReadAloud::default(),
+            listening_to_book: false,
+            installing_voice: false,
+            persian_voice: None,
             ocr_tool: tts::find_tool("tesseract"),
             ocr_jobs: HashSet::new(),
             render_jobs: 0,
@@ -1291,6 +1299,7 @@ impl SmartPdfReaderApp {
                 }
                 BgEvent::OcrReady { path, page, result } => self.apply_ocr(path, page, result),
                 BgEvent::Queue(update) => self.update_translation_queue(update),
+                BgEvent::VoiceInstalled(result) => self.apply_voice_install(result),
                 BgEvent::AiSetup(event) => self.apply_ai_setup(event),
                 BgEvent::QueuePageSaved(page, result) => {
                     if let Some(queue) = &mut self.translation_queue {
@@ -2370,7 +2379,8 @@ impl SmartPdfReaderApp {
                                     ctx.copy_text(self.tabs[self.active_tab].translation_output.clone());
                                     self.status_msg = "Copied Persian translation to clipboard.".to_string();
                                 }
-                            });
+                                self.draw_listen_persian(ui, ctx);
+});
                             ui.add_space(4.0);
 
                             egui::Frame::group(ui.style())

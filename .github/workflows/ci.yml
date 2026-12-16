@@ -45,5 +45,9 @@ jobs:
       - name: Run unit and integration tests
         run: cargo test --locked
 
+      - name: Install the Persian voice and speak one sentence
+        if: runner.os != 'macOS'
+        run: cargo test --locked installs_the_persian_voice_and_speaks -- --ignored
+
       - name: Build release binary
         run: cargo build --release --locked

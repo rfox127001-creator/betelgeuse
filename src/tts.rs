@@ -3,6 +3,8 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use crate::piper::Playlist;
+
 pub const INSTALL_HINT: &str = "Install espeak-ng or speech-dispatcher for Read Aloud";
 
 #[cfg(unix)]
@@ -28,25 +30,13 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
 
 #[derive(Clone)]
 enum Voice {
-    Piper {
-        program: PathBuf,
-        model: PathBuf,
-        player: PathBuf,
-    },
     Espeak(PathBuf),
     Dispatcher(PathBuf),
     /// The speech built into Windows, reached through PowerShell.
     Windows(PathBuf),
 }
 
-fn select_voice(tool: impl Fn(&str) -> Option<PathBuf>, model: Option<PathBuf>) -> Option<Voice> {
-    if let (Some(program), Some(model), Some(player)) = (tool("piper"), model, tool("aplay")) {
-        return Some(Voice::Piper {
-            program,
-            model,
-            player,
-        });
-    }
+fn select_voice(tool: impl Fn(&str) -> Option<PathBuf>) -> Option<Voice> {
     tool("espeak-ng")
         .map(Voice::Espeak)
         .or_else(|| tool("spd-say").map(Voice::Dispatcher))
@@ -66,6 +56,35 @@ fn clean_text(text: &str) -> String {
         .join(" ")
 }
 
+/// Leaves out what is tiring to hear: code lines, page numbers and English in parentheses
+/// that repeats the Persian word before it.
+fn spoken_text(text: &str) -> String {
+    let persian = text.chars().any(crate::persian_bidi::is_persian_arabic);
+    let mut out = String::new();
+    for line in text.lines() {
+        if !line.chars().any(char::is_alphabetic) || crate::libre::looks_like_code(line) {
+            continue;
+        }
+        let mut rest = line;
+        while let Some((before, after)) = rest.split_once('(') {
+            let Some((inside, next)) = after.split_once(')') else {
+                break;
+            };
+            let repeats = persian && inside.is_ascii() && inside.chars().any(char::is_alphabetic);
+            out.push_str(if repeats {
+                before.trim_end()
+            } else {
+                &rest[..before.len() + inside.len() + 2]
+            });
+            rest = next;
+        }
+        out.push_str(rest);
+        out.push('\n');
+    }
+    out.retain(|c| !matches!(c, '`' | '*' | '#' | '•' | '\u{f0a1}' | '\u{f0a7}'));
+    out
+}
+
 fn dispatcher_command(program: &Path) -> Command {
     let mut command = crate::process::command(program);
     command.args([
@@ -77,13 +96,7 @@ fn dispatcher_command(program: &Path) -> Command {
     command
 }
 
-fn speech_command(
-    voice: &Voice,
-    speed: f32,
-    persian: bool,
-    wav: Option<&Path>,
-    text: &str,
-) -> Command {
+fn speech_command(voice: &Voice, speed: f32, persian: bool, text: &str) -> Command {
     let speed = if speed.is_finite() {
         speed.clamp(0.8, 1.5)
     } else {
@@ -118,16 +131,6 @@ fn speech_command(
             command.arg(windows_speech_script(rate, ""));
             command
         }
-        Voice::Piper { program, model, .. } => {
-            let mut command = crate::process::command(program);
-            command
-                .arg("-m")
-                .arg(model)
-                .arg("-f")
-                .arg(wav.expect("Piper uses a private WAV file"))
-                .args(["--length_scale", &format!("{:.3}", 1.0 / speed)]);
-            command
-        }
     }
 }
 
@@ -144,8 +147,6 @@ fn windows_speech_script(rate: i32, setup: &str) -> String {
 struct Speech {
     voice: Voice,
     child: Child,
-    wav: Option<tempfile::NamedTempFile>,
-    playing_wav: bool,
     remaining: VecDeque<String>,
     speed: f32,
     persian: bool,
@@ -154,39 +155,35 @@ struct Speech {
 #[derive(Default)]
 pub struct ReadAloud {
     speech: Option<Speech>,
+    playlist: Option<Playlist>,
 }
 
 impl ReadAloud {
     pub fn is_running(&self) -> bool {
-        self.speech.is_some()
+        self.speech.is_some() || self.playlist.is_some()
     }
 
     pub fn start(&mut self, text: &str, speed: f32) -> Result<(), String> {
         self.stop();
-        let model = std::env::var_os("SMART_PDF_PIPER_MODEL")
-            .map(PathBuf::from)
-            .filter(|path| path.is_file());
-        let voice = select_voice(find_tool, model).ok_or(INSTALL_HINT)?;
-        let text = clean_text(text);
+        let persian = text.chars().any(crate::persian_bidi::is_persian_arabic);
+        if let Some(voice) = crate::piper::find(persian) {
+            let mut playlist = Playlist::new(voice, &spoken_text(text), speed.clamp(0.8, 1.5));
+            if !playlist.poll()? {
+                return Err("This page has no text to read aloud.".to_owned());
+            }
+            self.playlist = Some(playlist);
+            return Ok(());
+        }
+        let voice = select_voice(find_tool).ok_or(INSTALL_HINT)?;
+        let text = clean_text(&spoken_text(text));
         if text.is_empty() {
             return Err("Select text or open a page with readable text.".to_owned());
         }
-        let persian = text.chars().any(crate::persian_bidi::is_persian_arabic);
         if persian && matches!(voice, Voice::Windows(_)) {
             return Err(
                 "Windows has no Persian voice. Install espeak-ng to hear Persian.".to_owned(),
             );
         }
-        let wav = if matches!(voice, Voice::Piper { .. }) {
-            Some(
-                tempfile::Builder::new()
-                    .suffix(".wav")
-                    .tempfile()
-                    .map_err(|err| format!("Could not prepare Piper audio: {err}"))?,
-            )
-        } else {
-            None
-        };
         let mut remaining = if matches!(voice, Voice::Dispatcher(_)) {
             // Reserve space under Linux's per-argument limit and keep every chunk playable.
             crate::translator::chapter_chunks(&text, 15_000)
@@ -197,18 +194,10 @@ impl ReadAloud {
             VecDeque::from([text])
         };
         let first = remaining.pop_front().unwrap_or_default();
-        let child = spawn_speech(
-            &voice,
-            speed,
-            persian,
-            wav.as_ref().map(|file| file.path()),
-            first,
-        )?;
+        let child = spawn_speech(&voice, speed, persian, first)?;
         self.speech = Some(Speech {
             voice,
             child,
-            wav,
-            playing_wav: false,
             remaining,
             speed,
             persian,
@@ -217,6 +206,12 @@ impl ReadAloud {
     }
 
     pub fn poll(&mut self) -> Result<(), String> {
+        if let Some(playlist) = &mut self.playlist {
+            if !playlist.poll()? {
+                self.playlist = None;
+            }
+            return Ok(());
+        }
         let Some(speech) = &mut self.speech else {
             return Ok(());
         };
@@ -231,23 +226,8 @@ impl ReadAloud {
                 "Read Aloud exited with {status}. Check the local speech and audio setup."
             ));
         }
-        if let Voice::Piper { player, .. } = &speech.voice {
-            if !speech.playing_wav {
-                let wav = speech.wav.as_ref().expect("Piper audio file");
-                speech.child = crate::process::command(player)
-                    .arg("-q")
-                    .arg(wav.path())
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(|err| format!("Could not play Piper audio: {err}"))?;
-                speech.playing_wav = true;
-                return Ok(());
-            }
-        }
         if let Some(next) = speech.remaining.pop_front() {
-            speech.child = spawn_speech(&speech.voice, speech.speed, speech.persian, None, next)?;
+            speech.child = spawn_speech(&speech.voice, speech.speed, speech.persian, next)?;
         } else {
             self.speech = None;
         }
@@ -255,6 +235,7 @@ impl ReadAloud {
     }
 
     pub fn stop(&mut self) {
+        self.playlist = None;
         if let Some(mut speech) = self.speech.take() {
             let was_speaking = matches!(speech.child.try_wait(), Ok(None));
             let _ = speech.child.kill();
@@ -285,15 +266,9 @@ impl Drop for ReadAloud {
     }
 }
 
-fn spawn_speech(
-    voice: &Voice,
-    speed: f32,
-    persian: bool,
-    wav: Option<&Path>,
-    text: String,
-) -> Result<Child, String> {
+fn spawn_speech(voice: &Voice, speed: f32, persian: bool, text: String) -> Result<Child, String> {
     let uses_stdin = !matches!(voice, Voice::Dispatcher(_));
-    let mut command = speech_command(voice, speed, persian, wav, &text);
+    let mut command = speech_command(voice, speed, persian, &text);
     let mut child = command
         .stdin(if uses_stdin {
             Stdio::piped()
@@ -318,12 +293,104 @@ use std::time::Duration;
 
 impl super::SmartPdfReaderApp {
     pub(super) fn stop_read_aloud(&mut self) {
+        self.listening_to_book = false;
         if self.read_aloud.is_running() {
             self.read_aloud.stop();
             if self.status_msg == "Reading aloud…" {
                 self.status_msg.clear();
             }
         }
+    }
+
+    /// Reads the saved Persian translation and continues with the next translated pages.
+    fn listen_persian(&mut self, ctx: &egui::Context) {
+        let tab = &self.tabs[self.active_tab];
+        let saved = self
+            .current_key_str()
+            .and_then(|key| self.state.books.get(&key))
+            .and_then(|book| book.translations.get(&tab.page));
+        let whole_page = saved.is_some();
+        let text = saved.unwrap_or(&tab.translation_output);
+        self.status_msg = match self.read_aloud.start(text, self.state.tts_speed) {
+            Ok(()) => {
+                self.listening_to_book = whole_page;
+                "Reading aloud…".to_owned()
+            }
+            Err(error) => error,
+        };
+        ctx.request_repaint();
+    }
+
+    pub(super) fn continue_listening(&mut self, ctx: &egui::Context) {
+        let tab = &self.tabs[self.active_tab];
+        let book = self
+            .current_key_str()
+            .and_then(|key| self.state.books.get(&key));
+        // Empty pages have no translation, so look a little further.
+        let next = (tab.page + 1..=tab.page_count.min(tab.page + 3))
+            .find(|page| book.is_some_and(|book| book.translations.contains_key(page)));
+        match next {
+            Some(page) => {
+                self.change_location(page, true, true);
+                self.listen_persian(ctx);
+            }
+            None => {
+                self.listening_to_book = false;
+                self.status_msg = "The next page has no Persian translation yet.".to_owned();
+            }
+        }
+    }
+
+    pub(super) fn draw_listen_persian(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if self.read_aloud.is_running() {
+            if ui.button("Stop").on_hover_text("Stop Read Aloud").clicked() {
+                self.stop_read_aloud();
+            }
+            return;
+        }
+        if self.installing_voice {
+            ui.label("Getting the Persian voice…");
+            return;
+        }
+        let has_text = !self.tabs[self.active_tab]
+            .translation_output
+            .trim()
+            .is_empty();
+        if ui
+            .add_enabled(has_text, egui::Button::new("Listen in Persian"))
+            .on_hover_text("Read the translation aloud and continue with the next translated pages")
+            .clicked()
+        {
+            self.listen_persian(ctx);
+        }
+        let voice_missing = !*self
+            .persian_voice
+            .get_or_insert_with(|| crate::piper::find(true).is_some());
+        if voice_missing
+            && crate::piper::can_install()
+            && ui
+                .button("Get Persian voice")
+                .on_hover_text(
+                    "Downloads a natural voice once (about 90 MB). After that it works offline.",
+                )
+                .clicked()
+        {
+            self.installing_voice = true;
+            let (tx, ctx) = (self.bg_tx.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(super::BgEvent::VoiceInstalled(crate::piper::install()));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    pub(super) fn apply_voice_install(&mut self, result: Result<(), String>) {
+        self.installing_voice = false;
+        self.persian_voice = None;
+        self.status_msg = match result {
+            Ok(()) => "The Persian voice is ready. Press Listen in Persian.".to_owned(),
+            Err(error) => error,
+        };
     }
 
     pub(super) fn draw_listen_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -364,9 +431,12 @@ impl super::SmartPdfReaderApp {
     }
 
     pub(super) fn poll_read_aloud(&mut self, ctx: &egui::Context) {
+        let was_running = self.read_aloud.is_running();
         if let Err(error) = self.read_aloud.poll() {
-            self.read_aloud.stop();
+            self.stop_read_aloud();
             self.status_msg = error;
+        } else if was_running && !self.read_aloud.is_running() && self.listening_to_book {
+            self.continue_listening(ctx);
         } else if !self.read_aloud.is_running() && self.status_msg == "Reading aloud…" {
             self.status_msg.clear();
         }
@@ -395,18 +465,14 @@ mod tests {
     }
 
     #[test]
-    fn chooses_a_configured_piper_or_an_available_local_engine() {
+    fn chooses_an_available_local_engine() {
         let tool = |name: &str| Some(PathBuf::from(name));
+        assert!(matches!(select_voice(tool), Some(Voice::Espeak(_))));
         assert!(matches!(
-            select_voice(tool, Some("voice.onnx".into())),
-            Some(Voice::Piper { .. })
-        ));
-        assert!(matches!(select_voice(tool, None), Some(Voice::Espeak(_))));
-        assert!(matches!(
-            select_voice(|name| (name == "spd-say").then(|| name.into()), None),
+            select_voice(|name| (name == "spd-say").then(|| name.into())),
             Some(Voice::Dispatcher(_))
         ));
-        assert!(select_voice(|_| None, None).is_none());
+        assert!(select_voice(|_| None).is_none());
     }
 
     #[cfg(target_os = "linux")]
@@ -426,8 +492,6 @@ mod tests {
         app.read_aloud.speech = Some(Speech {
             voice: Voice::Espeak("espeak-ng".into()),
             child,
-            wav: None,
-            playing_wav: false,
             remaining: VecDeque::new(),
             speed: 1.0,
             persian: false,
@@ -439,19 +503,26 @@ mod tests {
     }
 
     #[test]
+    fn code_and_repeated_english_are_not_read() {
+        let page = "۵۷\nنشت حافظه (`memory leak`) در Kubernetes (مهم) است.\nkind: Pod\nپایان";
+        assert_eq!(
+            spoken_text(page),
+            "نشت حافظه در Kubernetes (مهم) است.\nپایان\n"
+        );
+        assert_eq!(
+            spoken_text("A leak (memory) here"),
+            "A leak (memory) here\n"
+        );
+    }
+
+    #[test]
     fn treats_document_text_as_data_and_clamps_speech_speed() {
         let text = clean_text("--stop\nمتن\0\t\u{1b} end");
         assert_eq!(text, "--stop متن end");
-        let command = speech_command(&Voice::Espeak("espeak-ng".into()), 10.0, true, None, &text);
+        let command = speech_command(&Voice::Espeak("espeak-ng".into()), 10.0, true, &text);
         let args = command.get_args().collect::<Vec<_>>();
         assert_eq!(args, ["--stdin", "-v", "fa", "-s", "263"]);
-        let command = speech_command(
-            &Voice::Dispatcher("spd-say".into()),
-            0.5,
-            false,
-            None,
-            &text,
-        );
+        let command = speech_command(&Voice::Dispatcher("spd-say".into()), 0.5, false, &text);
         let args = command.get_args().collect::<Vec<_>>();
         assert!(args.ends_with(&[OsStr::new("-20"), OsStr::new("--"), OsStr::new(&text)]));
     }

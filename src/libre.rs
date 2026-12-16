@@ -42,7 +42,7 @@ const CODE_STARTS: &[&str] = &[
     "class ",
 ];
 
-fn looks_like_code(line: &str) -> bool {
+pub fn looks_like_code(line: &str) -> bool {
     let text = line.trim();
     if text.is_empty() {
         return false;

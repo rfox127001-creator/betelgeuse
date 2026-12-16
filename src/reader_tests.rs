@@ -803,3 +803,20 @@ fn whole_book_asks_before_it_starts() {
     assert!(locate_label(&frame, "2 pages with LibreTranslate.").is_some());
     assert!(locate_label(&frame, "Start").is_some());
 }
+
+#[test]
+fn listening_continues_with_the_next_translated_page() {
+    let mut test = ReaderTest::new("listen-book", false);
+    let key = test.app.current_key_str().unwrap();
+    test.app.tabs[test.app.active_tab].page_count = 4;
+    test.app.tabs[test.app.active_tab].page = 1;
+    let book = test.app.state.books.entry(key).or_default();
+    // Text without letters starts no speech program, so the test needs no sound.
+    book.translations = [(1, "۱".to_owned()), (3, "۳".to_owned())].into();
+    test.app.listening_to_book = true;
+    test.app.continue_listening(&test.ctx);
+    assert_eq!(test.app.tabs[test.app.active_tab].page, 3);
+    test.app.continue_listening(&test.ctx);
+    assert_eq!(test.app.tabs[test.app.active_tab].page, 3);
+    assert!(!test.app.listening_to_book);
+}

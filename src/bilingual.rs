@@ -118,6 +118,7 @@ impl SmartPdfReaderApp {
         if translate {
             self.translate_text(ctx, false, true);
         }
+        ui.horizontal_wrapped(|ui| self.draw_listen_persian(ui, ctx));
         self.draw_queue_controls(ctx, ui);
         ui.horizontal_wrapped(|ui| {
             let size_label = ui.label("Text size");

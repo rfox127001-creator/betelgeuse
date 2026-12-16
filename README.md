@@ -75,6 +75,14 @@ Press **Test Translation** to check your choice. The API key is stored in Betelg
 
 To translate a whole book, open the **Translate** tab and press **Translate whole book**. If you change to a better engine later, tick **Replace translations made by another engine**.
 
+## Listen to a Book in Persian
+
+1. Translate the page or the whole book.
+2. Press **Get Persian voice** in the Translate tab. It downloads the voice once (about 90 MB) and then works offline on Linux and Windows.
+3. Press **Listen in Persian**. Reading continues with the next translated pages until you press **Stop**. Code is skipped.
+
+The voice is `fa_IR-reza_ibrahim` (CC0) from [Piper voices](https://huggingface.co/rhasspy/piper-voices). You can put another `fa_*.onnx` voice and its `.json` file in the `voices` folder beside Betelgeuse's `state.json`.
+
 ## Build & Install
 
 ```bash
