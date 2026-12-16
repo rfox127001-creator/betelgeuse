@@ -25,7 +25,9 @@ No Electron. No WebView. No Node.js. Just a single native Rust binary (`eframe`/
 - **Built-In Persian RTL Translation & Study Workspace:**
   - Pure-Rust Persian contextual shaper and RTL BiDi renderer with embedded **Vazirmatn** font.
   - **50/50 Bilingual Split View** synced to your active page or chapter.
-  - Supports **LibreTranslate** (`http://127.0.0.1:5000`, zero-LLM offline) and any **OpenAI-compatible local/LAN server** (`http://127.0.0.1:11434/v1` for Ollama, llama.cpp, LM Studio, etc.), plus background multi-page pre-translation.
+  - Works with any AI server that has the OpenAI chat API: Ollama, LM Studio, llama.cpp, vLLM and Jan on your computer or home network, or Gemini, OpenRouter, Groq, DeepSeek, Mistral, OpenAI and Claude over the internet.
+  - **LibreTranslate** works offline without an AI model. Betelgeuse starts it when needed, repairs broken PDF lines, and keeps code unchanged.
+  - **Translate whole book** runs in the background, saves every page, and continues where it stopped. An editable glossary keeps terms the same in the whole book.
   - Instant offline EN → FA CS glossary, **One-Click Vocabulary Saver** with **Anki (`.tsv`)** & Markdown export, **Scanned PDF OCR** (`tesseract` or vision AI), and offline **Read Aloud TTS** (`piper` / `spd-say` / `espeak-ng`).
 - **Multi-Book Tabs, Bookshelf & Full Study Backup:**
   - Open multiple PDF/EPUB books in tabs with automatic session restore, cover-preview Bookshelf library, and one-click JSON backup & restore of all bookmarks, highlights, notes, translations, and vocabulary.
@@ -41,8 +43,8 @@ No Electron. No WebView. No Node.js. Just a single native Rust binary (`eframe`/
 - **To build from source:** Rust & Cargo (`rustc`, `cargo`)
 - **Optional:**
   - `tesseract` for local scanned-PDF OCR
-  - `espeak-ng`, `speech-dispatcher` (`spd-say`), or `piper` for Read Aloud TTS (Linux)
-  - A local `LibreTranslate` or `Ollama` / `llama-server` instance for AI translation
+  - `espeak-ng`, `speech-dispatcher` (`spd-say`), or `piper` for Read Aloud on Linux. Windows uses its built-in English voice; Persian needs `espeak-ng`
+  - LibreTranslate or an AI server for translation
 
 No dedicated GPU is required — works on integrated Intel/AMD graphics, Apple Silicon, or software OpenGL (`LIBGL_ALWAYS_SOFTWARE=1`).
 
@@ -55,6 +57,23 @@ Run `betelgeuse-windows-x86_64-setup.exe` from the release. The installer includ
 For a portable copy, extract the entire `betelgeuse-windows-x86_64.zip` and open `betelgeuse.exe`.
 
 To run from a source checkout in PowerShell, install Rust and the PDF tools listed above, then run `cargo run --release --locked`.
+
+## Run on Linux
+
+Extract `betelgeuse-linux-x86_64.tar.gz` and run `./install.sh` inside the folder. It installs the ready-made program for your user; Rust is not needed. PDF files also need Poppler (see above).
+
+## Set Up Translation
+
+Open **Study → AI Setup**.
+
+1. **An AI on this computer:** start Ollama or LM Studio and press **Find AI on this computer**.
+2. **An AI on your home network:** type its address, such as `http://server-name:8080`, then press **Load Models**.
+3. **An internet service:** choose it from the list and enter your API key. The page text is sent to that service, and the service can charge for it.
+4. **No AI:** choose LibreTranslate. Install it once with `pip install libretranslate`.
+
+Press **Test Translation** to check your choice. The API key is stored in Betelgeuse's settings file on your computer and is left out of backups.
+
+To translate a whole book, open the **Translate** tab and press **Translate whole book**. If you change to a better engine later, tick **Replace translations made by another engine**.
 
 ## Build & Install
 

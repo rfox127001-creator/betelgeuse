@@ -82,6 +82,8 @@ pub struct BookState {
     pub bookmarks: Vec<usize>,
     pub notes: Vec<BookNote>,
     pub translations: HashMap<usize, String>,
+    /// Engine that wrote each translation; missing for pages saved by older versions.
+    pub translated_by: HashMap<usize, String>,
     pub ocr_pages: HashMap<usize, String>,
     pub zoom_percent: Option<u32>,
     pub fit_width: Option<bool>,
@@ -228,6 +230,22 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_state_is_kept_and_backups_have_no_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, "{broken").unwrap();
+        assert!(load_state_from(&path).books.is_empty());
+        let kept = dir.path().join("state.unreadable.json");
+        assert_eq!(fs::read_to_string(kept).unwrap(), "{broken");
+
+        let mut state = AppState::default();
+        state.translator.openai_api_key = "secret-key".into();
+        let backup = dir.path().join("backup.json");
+        export_study_backup(&state, &backup).unwrap();
+        assert!(!fs::read_to_string(backup).unwrap().contains("secret-key"));
+    }
+
+    #[test]
     fn legacy_notes_and_time_keep_additive_defaults() {
         let book: BookState = serde_json::from_str(
             r#"{"last_page":4,"notes":[
@@ -288,10 +306,8 @@ mod tests {
             book_title: "C23".into(),
             page: 12,
         });
-        let path = std::env::temp_dir().join(format!(
-            "smart-pdf-backup-test-{}.json",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("smart-pdf-backup-test-{}.json", std::process::id()));
         export_study_backup(&state, &path).unwrap();
         let restored = import_study_backup(&path).unwrap();
         let _ = fs::remove_file(&path);
@@ -314,10 +330,18 @@ pub fn state_file_path() -> PathBuf {
 
 pub fn load_state() -> AppState {
     let path = state_file_path();
-    fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<AppState>(&s).ok())
-        .unwrap_or_default()
+    load_state_from(&path)
+}
+
+fn load_state_from(path: &Path) -> AppState {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return AppState::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_else(|_| {
+        // The next save would overwrite the file, so keep the unreadable study data.
+        let _ = fs::copy(path, path.with_extension("unreadable.json"));
+        AppState::default()
+    })
 }
 
 struct SaveRequest {
@@ -454,7 +478,10 @@ pub fn export_book_markdown(
 /// Exports all study data (bookmarks, highlights, notes, saved Persian translations,
 /// OCR pages, vocabulary deck, and reading preferences) into a single JSON backup file.
 pub fn export_study_backup(state: &AppState, dest: &Path) -> Result<(), String> {
-    let json = serde_json::to_string_pretty(state)
+    let mut state = state.clone();
+    // Backups are shared and copied; the API key stays on this computer.
+    state.translator.openai_api_key.clear();
+    let json = serde_json::to_string_pretty(&state)
         .map_err(|e| format!("Failed to serialize backup: {e}"))?;
     fs::write(dest, json).map_err(|e| format!("Failed to write backup file: {e}"))
 }

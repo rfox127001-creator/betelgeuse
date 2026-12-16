@@ -888,7 +888,8 @@ impl SmartPdfReaderApp {
         {
             let words = &self.tabs[self.active_tab].word_cache[&page];
             let span = WordSpan::new(selection.start_idx, selection.end_idx);
-            let page_is_dark = self.current_eye_profile().tone != crate::eye_care::EyeTone::OriginalColors
+            let page_is_dark = self.current_eye_profile().tone
+                != crate::eye_care::EyeTone::OriginalColors
                 && palette.is_dark;
             let fill = crate::highlights::selection_fill(palette, page_is_dark);
             let painter = ui.painter();

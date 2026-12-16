@@ -1,0 +1,388 @@
+//! The "AI Setup" tab and the buttons that translate many pages.
+use eframe::egui::{self, RichText};
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use crate::ai_server::{self, PROVIDERS};
+use crate::reading_progress::short_duration;
+use crate::translation_queue::{book_pages, upcoming_pages};
+use crate::translator::{translate_or_explain, PersianTermStyle, TranslatorBackend};
+use crate::{glossary, storage, BgEvent, SmartPdfReaderApp};
+
+const SAMPLE: &str =
+    "The container has a memory leak, so Kubernetes restarts it when the liveness probe fails.";
+
+/// What the setup tab shows but never saves.
+#[derive(Default)]
+pub struct AiSetup {
+    pub models: Vec<String>,
+    pub note: String,
+    pub busy: bool,
+    confirm_book: bool,
+    pub redo_other_engines: bool,
+}
+
+pub enum AiSetupEvent {
+    Models(Result<Vec<String>, String>),
+    Found(Option<(String, Vec<String>)>),
+    Tested(Result<(String, f32), String>),
+}
+
+impl SmartPdfReaderApp {
+    fn ai_job(&mut self, ctx: &egui::Context, job: impl FnOnce() -> AiSetupEvent + Send + 'static) {
+        self.ai_setup.busy = true;
+        self.ai_setup.note = "Please wait…".to_owned();
+        let (tx, ctx) = (self.bg_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(BgEvent::AiSetup(job()));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn apply_ai_setup(&mut self, event: AiSetupEvent) {
+        self.ai_setup.busy = false;
+        let note = match event {
+            AiSetupEvent::Models(Ok(models)) => {
+                let note = format!("Found {} model(s). Choose one below.", models.len());
+                self.ai_setup.models = models;
+                note
+            }
+            AiSetupEvent::Found(Some((url, models))) => {
+                let note = format!("Found a running AI at {url}. Choose a model below.");
+                let translator = &mut self.state.translator;
+                translator.backend = TranslatorBackend::OpenAiCompatible;
+                if ai_server::normalize_base(&translator.openai_base_url) != url {
+                    translator.openai_api_key.clear();
+                }
+                translator.openai_base_url = url;
+                translator.openai_model = models[0].clone();
+                self.ai_setup.models = models;
+                self.save_state();
+                note
+            }
+            AiSetupEvent::Found(None) => {
+                "No AI program is running on this computer. Start Ollama or LM Studio, or type an address.".to_owned()
+            }
+            AiSetupEvent::Tested(Ok((text, seconds))) => {
+                self.tabs[self.active_tab].translation_output = text;
+                format!("It works ({seconds:.1} s). The sample is in the Translate tab.")
+            }
+            AiSetupEvent::Models(Err(error)) | AiSetupEvent::Tested(Err(error)) => error,
+        };
+        self.ai_setup.note = note;
+    }
+
+    pub(super) fn draw_settings(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.label(RichText::new("Translation Engine").strong());
+        let backend = &mut self.state.translator.backend;
+        changed |= ui
+            .radio_value(
+                backend,
+                TranslatorBackend::OpenAiCompatible,
+                "AI model (best for books)",
+            )
+            .changed();
+        changed |= ui
+            .radio_value(
+                backend,
+                TranslatorBackend::LibreTranslate,
+                "LibreTranslate (fast, offline, simpler)",
+            )
+            .changed();
+        ui.separator();
+        match self.state.translator.backend {
+            TranslatorBackend::OpenAiCompatible => changed |= self.draw_ai_server(ctx, ui),
+            TranslatorBackend::LibreTranslate => {
+                ui.label("LibreTranslate URL:");
+                changed |= ui
+                    .text_edit_singleline(&mut self.state.translator.libretranslate_url)
+                    .changed();
+                ui.small("If it is installed on this computer, it starts by itself.");
+            }
+        }
+        if ui
+            .add_enabled(!self.ai_setup.busy, egui::Button::new("Test Translation"))
+            .clicked()
+        {
+            let cfg = self.state.translator.clone();
+            self.ai_job(ctx, move || {
+                let started = Instant::now();
+                AiSetupEvent::Tested(
+                    translate_or_explain(&cfg, SAMPLE, false)
+                        .map(|text| (text, started.elapsed().as_secs_f32())),
+                )
+            });
+        }
+        if !self.ai_setup.note.is_empty() {
+            ui.label(&self.ai_setup.note);
+        }
+        if let Some(host) = self.state.translator.internet_host() {
+            ui.small(format!(
+                "The text you translate is sent over the internet to {host}."
+            ));
+        }
+
+        ui.separator();
+        ui.label("Technical Term Style (Persian/English):");
+        for style in PersianTermStyle::ALL {
+            changed |= ui
+                .radio_value(&mut self.state.translator.term_style, style, style.label())
+                .changed();
+        }
+        ui.collapsing("Glossary (fixed translations)", |ui| {
+            ui.small("One per line: english word = Persian word");
+            changed |= ui
+                .add(
+                    egui::TextEdit::multiline(&mut self.state.translator.glossary)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(8),
+                )
+                .changed();
+            if ui.small_button("Restore the built-in glossary").clicked() {
+                self.state.translator.glossary = glossary::DEFAULT.to_owned();
+                changed = true;
+            }
+        });
+
+        ui.separator();
+        self.draw_backup(ctx, ui);
+        if changed {
+            self.save_state();
+        }
+    }
+
+    fn draw_ai_server(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        let base = ai_server::normalize_base(&self.state.translator.openai_base_url);
+        let current = PROVIDERS
+            .iter()
+            .find(|provider| provider.url == base)
+            .map_or("Other server", |provider| provider.name);
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("ai-provider")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for provider in PROVIDERS {
+                        if ui
+                            .selectable_label(provider.name == current, provider.name)
+                            .clicked()
+                            && provider.url != base
+                        {
+                            let translator = &mut self.state.translator;
+                            translator.openai_base_url = provider.url.to_owned();
+                            // A key belongs to one service and must not reach another.
+                            translator.openai_api_key.clear();
+                            translator.openai_model.clear();
+                            self.ai_setup.models.clear();
+                            self.ai_setup.note.clear();
+                            changed = true;
+                        }
+                    }
+                });
+            if ui
+                .add_enabled(
+                    !self.ai_setup.busy,
+                    egui::Button::new("Find AI on this computer"),
+                )
+                .clicked()
+            {
+                self.ai_job(ctx, || {
+                    AiSetupEvent::Found(ai_server::find_on_this_computer())
+                });
+            }
+        });
+        let translator = &mut self.state.translator;
+        ui.label("Server address:");
+        changed |= ui
+            .text_edit_singleline(&mut translator.openai_base_url)
+            .changed();
+        ui.label("API key (empty for your own computer):");
+        changed |= ui
+            .add(egui::TextEdit::singleline(&mut translator.openai_api_key).password(true))
+            .changed();
+        ui.label("Model (empty: the first one of the server):");
+        changed |= ui
+            .text_edit_singleline(&mut translator.openai_model)
+            .changed();
+        if !self.ai_setup.models.is_empty() {
+            egui::ComboBox::from_id_salt("ai-model")
+                .selected_text("Choose a model")
+                .show_ui(ui, |ui| {
+                    for model in &self.ai_setup.models {
+                        changed |= ui
+                            .selectable_value(&mut translator.openai_model, model.clone(), model)
+                            .changed();
+                    }
+                });
+        }
+        if ui
+            .add_enabled(!self.ai_setup.busy, egui::Button::new("Load Models"))
+            .clicked()
+        {
+            let (base, key) = (
+                translator.openai_base_url.clone(),
+                translator.openai_api_key.clone(),
+            );
+            self.ai_job(ctx, move || {
+                AiSetupEvent::Models(ai_server::list_models(&base, &key))
+            });
+        }
+        changed
+    }
+
+    fn draw_backup(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Study Data Backup & Restore").strong());
+        ui.small(
+            "Save or restore all bookmarks, highlights, notes, Persian translations, OCR pages, and vocabulary in one file. The API key is not included.",
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Backup Study Data…").clicked() {
+                if let Some(dest) = rfd::FileDialog::new()
+                    .set_file_name("betelgeuse-backup.json")
+                    .add_filter("JSON Backup", &["json"])
+                    .save_file()
+                {
+                    self.save_state();
+                    self.status_msg = match storage::export_study_backup(&self.state, &dest) {
+                        Ok(()) => format!(
+                            "Backed up {} book(s) & {} vocab word(s) to {}",
+                            self.state.books.len(),
+                            self.state.vocabulary.len(),
+                            dest.display()
+                        ),
+                        Err(err) => err,
+                    };
+                }
+            }
+            if ui.button("Restore Backup…").clicked() {
+                if let Some(src) = rfd::FileDialog::new()
+                    .add_filter("JSON Backup", &["json"])
+                    .pick_file()
+                {
+                    match storage::import_study_backup(&src) {
+                        Ok(mut restored) => {
+                            let (books_n, vocab_n) =
+                                (restored.books.len(), restored.vocabulary.len());
+                            let (old, new) = (&self.state.translator, &mut restored.translator);
+                            if old.openai_base_url == new.openai_base_url
+                                && new.openai_api_key.is_empty()
+                            {
+                                new.openai_api_key.clone_from(&old.openai_api_key);
+                            }
+                            self.state = restored;
+                            self.sync_eye_visuals(ctx);
+                            self.invalidate_eye_textures();
+                            self.save_state();
+                            self.status_msg = format!(
+                                "Restored backup ({books_n} book(s), {vocab_n} vocab word(s))."
+                            );
+                        }
+                        Err(err) => self.status_msg = err,
+                    }
+                }
+            }
+        });
+    }
+
+    /// Pages of the open book that still need this engine.
+    pub(super) fn pages_to_translate(&self, whole_book: bool) -> Vec<usize> {
+        let tab = &self.tabs[self.active_tab];
+        let book = self
+            .current_key_str()
+            .and_then(|key| self.state.books.get(&key));
+        let engine = self.state.translator.engine_label();
+        let done = |page: usize| {
+            book.is_some_and(|book| {
+                book.translations.contains_key(&page)
+                    && !(whole_book
+                        && self.ai_setup.redo_other_engines
+                        && book.translated_by.get(&page) != Some(&engine))
+            })
+        };
+        if whole_book {
+            book_pages(tab.page, tab.page_count, done)
+        } else {
+            upcoming_pages(tab.page, tab.page_count, done)
+        }
+    }
+
+    pub(super) fn draw_queue_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        if let Some(queue) = &self.translation_queue {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(queue_label(queue));
+                if ui
+                    .add_enabled(
+                        !queue.cancelled.load(Ordering::Relaxed),
+                        egui::Button::new("Stop"),
+                    )
+                    .on_hover_text("Finished pages stay saved. You can continue later.")
+                    .clicked()
+                {
+                    queue.cancelled.store(true, Ordering::Relaxed);
+                }
+            });
+            return;
+        }
+        let unit = if self.tabs[self.active_tab].epub.is_some() {
+            "chapters"
+        } else {
+            "pages"
+        };
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(format!("Translate next 5 {unit}")).clicked() {
+                let pages = self.pages_to_translate(false);
+                self.start_translation_queue(ctx, pages);
+            }
+            if ui.button("Translate whole book").clicked() {
+                self.ai_setup.confirm_book = !self.ai_setup.confirm_book;
+            }
+        });
+        if !self.ai_setup.confirm_book {
+            return;
+        }
+        ui.group(|ui| {
+            let count = self.pages_to_translate(true).len();
+            let engine = self.state.translator.engine_label();
+            ui.label(format!("{count} {unit} with {engine}."));
+            if let Some(host) = self.state.translator.internet_host() {
+                ui.label(format!(
+                    "The text goes over the internet to {host} and can cost money."
+                ));
+            }
+            ui.small(
+                "Keep Betelgeuse open and the computer awake. Finished pages are saved one by one.",
+            );
+            ui.checkbox(
+                &mut self.ai_setup.redo_other_engines,
+                "Replace translations made by another engine",
+            );
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(count > 0, egui::Button::new("Start"))
+                    .clicked()
+                {
+                    let pages = self.pages_to_translate(true);
+                    self.ai_setup.confirm_book = false;
+                    self.start_translation_queue(ctx, pages);
+                }
+                if ui.button("Not now").clicked() {
+                    self.ai_setup.confirm_book = false;
+                }
+            });
+        });
+    }
+}
+
+pub fn queue_label(queue: &crate::TranslationQueue) -> String {
+    if queue.cancelled.load(Ordering::Relaxed) {
+        return "Stopping after this page…".to_owned();
+    }
+    let mut label = format!("Translating {}/{}", queue.done, queue.total);
+    if queue.done > 0 && queue.done < queue.total {
+        let left = queue.started.elapsed().as_secs() * (queue.total - queue.done) as u64
+            / queue.done as u64;
+        label.push_str(&format!(" · about {} left", short_duration(left, true)));
+    }
+    label
+}

@@ -316,6 +316,8 @@ fn queue_checkpoints_follow_the_original_book_and_survive_restart() {
     let key = "original.pdf".to_owned();
     test.app.translation_queue = Some(TranslationQueue {
         key: key.clone(),
+        engine: "qwen".to_owned(),
+        started: Instant::now(),
         cancelled: Arc::new(AtomicBool::new(false)),
         total: 2,
         done: 0,
@@ -359,6 +361,7 @@ fn queue_checkpoints_follow_the_original_book_and_survive_restart() {
     let json = std::fs::read_to_string(&test.state_path).unwrap();
     let state: AppState = serde_json::from_str(&json).unwrap();
     assert_eq!(state.books[&key].translations[&2], "نخست");
+    assert_eq!(state.books[&key].translated_by[&2], "qwen");
     assert_eq!(state.books[&key].translations[&3], "دوم");
     assert!(state.toc_open);
 }
@@ -743,4 +746,60 @@ fn original_colors_keeps_the_study_panel_compact_and_exposes_pdf_geometry_contro
     assert!(ui.screen_size.x - ui.ctx.available_rect().right() <= 440.0);
     ui.click(&mut test.app, locate_label(&frame, "Reset").unwrap());
     assert_eq!(test.app.state.brightness_pct, 100);
+}
+
+#[test]
+fn whole_book_skips_finished_pages_and_can_redo_those_of_another_engine() {
+    let mut test = ReaderTest::new("whole-book", false);
+    test.app.tabs[test.app.active_tab].page_count = 4;
+    test.app.tabs[test.app.active_tab].page = 2;
+    let key = test.app.current_key_str().expect("open book");
+    test.app.state.translator.backend = crate::translator::TranslatorBackend::OpenAiCompatible;
+    test.app.state.translator.openai_model = "qwen".into();
+    let book = test.app.state.books.entry(key).or_default();
+    book.translations = [(1, "قدیمی".to_owned()), (3, "خوب".to_owned())].into();
+    book.translated_by = [(3, "qwen".to_owned())].into();
+    assert_eq!(test.app.pages_to_translate(true), [2, 4]);
+    test.app.ai_setup.redo_other_engines = true;
+    assert_eq!(test.app.pages_to_translate(true), [2, 4, 1]);
+    assert_eq!(test.app.pages_to_translate(false), [4]);
+}
+
+#[test]
+fn setup_tab_hides_the_key_and_changing_the_service_removes_it() {
+    let mut test = ReaderTest::new("ai-setup", false);
+    let mut ui = ReaderUi::new(test.ctx.clone());
+    test.app.side_open = true;
+    test.app.side_tab = SideTab::Settings;
+    let translator = &mut test.app.state.translator;
+    translator.backend = crate::translator::TranslatorBackend::OpenAiCompatible;
+    translator.openai_base_url = "https://openrouter.ai/api/v1".into();
+    translator.openai_api_key = "secret-key".into();
+    ui.frame(&mut test.app, vec![]);
+    let frame = ui.frame(&mut test.app, vec![]);
+    assert!(locate_label(&frame, "secret-key").is_none());
+    let provider = locate_label(&frame, "OpenRouter").unwrap();
+    ui.click(&mut test.app, provider);
+    let frame = ui.frame(&mut test.app, vec![]);
+    let other = locate_label(&frame, "LM Studio (this computer)").unwrap();
+    ui.click(&mut test.app, other);
+    let translator = &test.app.state.translator;
+    assert_eq!(translator.openai_base_url, "http://127.0.0.1:1234/v1");
+    assert_eq!(translator.openai_api_key, "");
+}
+
+#[test]
+fn whole_book_asks_before_it_starts() {
+    let mut test = ReaderTest::new("whole-book-confirm", false);
+    let mut ui = ReaderUi::new(test.ctx.clone());
+    test.app.side_open = true;
+    test.app.side_tab = SideTab::Translate;
+    ui.frame(&mut test.app, vec![]);
+    let frame = ui.frame(&mut test.app, vec![]);
+    let button = locate_label(&frame, "Translate whole book").unwrap();
+    ui.click(&mut test.app, button);
+    let frame = ui.frame(&mut test.app, vec![]);
+    assert!(test.app.translation_queue.is_none());
+    assert!(locate_label(&frame, "2 pages with LibreTranslate.").is_some());
+    assert!(locate_label(&frame, "Start").is_some());
 }

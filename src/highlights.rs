@@ -104,10 +104,8 @@ pub fn bake_page_highlights(
                     for x in x0..x1 {
                         let off = (row + x) * 4;
                         rgba[off] = (rgba[off] as f32 * mr).round().clamp(0.0, 255.0) as u8;
-                        rgba[off + 1] =
-                            (rgba[off + 1] as f32 * mg).round().clamp(0.0, 255.0) as u8;
-                        rgba[off + 2] =
-                            (rgba[off + 2] as f32 * mb).round().clamp(0.0, 255.0) as u8;
+                        rgba[off + 1] = (rgba[off + 1] as f32 * mg).round().clamp(0.0, 255.0) as u8;
+                        rgba[off + 2] = (rgba[off + 2] as f32 * mb).round().clamp(0.0, 255.0) as u8;
                     }
                 }
             } else {
@@ -397,8 +395,8 @@ mod tests {
     fn multiply_highlight_tints_white_paper_while_keeping_black_ink_pure_black() {
         // 4x2 image: left half white paper (255,255,255), right half jet-black text (0,0,0)
         let mut rgba = vec![
-            255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255,
-            255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255,
+            255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255, 255,
+            255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255,
         ];
         let words = vec![WordBox {
             text: "Helm".into(),

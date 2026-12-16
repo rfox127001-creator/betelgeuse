@@ -10,9 +10,21 @@ pub fn upcoming_pages(
         .collect()
 }
 
+/// The rest of the book first, then the pages before the current one.
+pub fn book_pages(current: usize, page_count: usize, cached: impl Fn(usize) -> bool) -> Vec<usize> {
+    (current.max(1)..=page_count)
+        .chain(1..current.min(page_count + 1))
+        .filter(|&page| !cached(page))
+        .collect()
+}
+
+/// One bad page must not end a night of work, but a stopped server must.
+const MAX_FAILURES_IN_A_ROW: usize = 3;
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum QueueUpdate {
     Page(usize, Option<String>),
+    Failed(usize),
     Finished {
         cancelled: bool,
         error: Option<String>,
@@ -26,15 +38,23 @@ pub fn run(
     mut report: impl FnMut(QueueUpdate),
 ) {
     let mut error = None;
+    let mut failures = 0;
     for page in pages {
         if cancelled.load(Ordering::Relaxed) {
             break;
         }
         match translate(page) {
-            Ok(result) => report(QueueUpdate::Page(page, result)),
+            Ok(result) => {
+                failures = 0;
+                report(QueueUpdate::Page(page, result));
+            }
             Err(reason) => {
                 error = Some(format!("Page {page}: {reason}"));
-                break;
+                report(QueueUpdate::Failed(page));
+                failures += 1;
+                if failures == MAX_FAILURES_IN_A_ROW {
+                    break;
+                }
             }
         }
     }
@@ -84,20 +104,51 @@ mod tests {
     }
 
     #[test]
-    fn reports_failure_with_the_requested_page() {
+    fn plans_the_whole_book_from_the_current_page() {
+        assert_eq!(book_pages(3, 5, |p| p == 4), vec![3, 5, 1, 2]);
+        assert_eq!(book_pages(1, 2, |_| false), vec![1, 2]);
+        assert!(book_pages(1, 0, |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_single_bad_page_is_skipped() {
         let mut updates = Vec::new();
         run(
-            vec![7, 8],
+            vec![1, 2, 3],
+            &AtomicBool::new(false),
+            |page| {
+                if page == 2 {
+                    Err("bad".to_owned())
+                } else {
+                    Ok(None)
+                }
+            },
+            |update| updates.push(update),
+        );
+        assert_eq!(updates[1], QueueUpdate::Failed(2));
+        assert_eq!(updates[2], QueueUpdate::Page(3, None));
+    }
+
+    #[test]
+    fn stops_after_repeated_failures_with_the_last_page() {
+        let mut updates = Vec::new();
+        run(
+            vec![6, 7, 8, 9],
             &AtomicBool::new(false),
             |_| Err("Service unavailable".to_owned()),
             |update| updates.push(update),
         );
         assert_eq!(
             updates,
-            vec![QueueUpdate::Finished {
-                cancelled: false,
-                error: Some("Page 7: Service unavailable".to_owned()),
-            }]
+            vec![
+                QueueUpdate::Failed(6),
+                QueueUpdate::Failed(7),
+                QueueUpdate::Failed(8),
+                QueueUpdate::Finished {
+                    cancelled: false,
+                    error: Some("Page 8: Service unavailable".to_owned()),
+                }
+            ]
         );
     }
 }

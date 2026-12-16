@@ -1,3 +1,7 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod ai_server;
+mod ai_setup;
 mod bilingual;
 mod book_tabs;
 mod bookshelf;
@@ -5,11 +9,14 @@ mod dictionary;
 mod epub;
 mod epub_view;
 mod eye_care;
+mod glossary;
 mod highlights;
+mod libre;
 mod ocr;
 mod pdf_engine;
 mod pdf_references;
 mod persian_bidi;
+mod process;
 mod reader_canvas;
 mod reading_progress;
 mod storage;
@@ -49,7 +56,7 @@ use reading_progress::{
 };
 use storage::{load_state, AppState, HighlightColor, StateWriter};
 use translation_queue::QueueUpdate;
-use translator::{translate_chapter, translate_or_explain, PersianTermStyle, TranslatorBackend};
+use translator::{translate_chapter, translate_or_explain};
 
 const MAX_RAW_CACHE: usize = 16;
 const MAX_CONCURRENT_RENDERS: usize = 3;
@@ -79,6 +86,7 @@ struct TranslationTarget {
     path: PathBuf,
     page: usize,
     cache_page: bool,
+    engine: String,
 }
 
 enum BgEvent {
@@ -125,6 +133,7 @@ enum BgEvent {
         result: Result<String, String>,
     },
     Queue(QueueUpdate),
+    AiSetup(ai_setup::AiSetupEvent),
     QueuePageSaved(usize, std::io::Result<()>),
     SearchDone {
         document_id: u64,
@@ -140,6 +149,8 @@ enum BgEvent {
 
 struct TranslationQueue {
     key: String,
+    engine: String,
+    started: Instant,
     cancelled: Arc<AtomicBool>,
     done: usize,
     saved: usize,
@@ -196,6 +207,7 @@ struct SmartPdfReaderApp {
     cover_jobs: HashSet<String>,
 
     translation_queue: Option<TranslationQueue>,
+    ai_setup: ai_setup::AiSetup,
     status_msg: String,
     side_open: bool,
     side_tab: SideTab,
@@ -276,6 +288,7 @@ impl SmartPdfReaderApp {
             covers: HashMap::new(),
             cover_jobs: HashSet::new(),
             translation_queue: None,
+            ai_setup: ai_setup::AiSetup::default(),
             status_msg: String::new(),
             side_open: false,
             side_tab: SideTab::Translate,
@@ -809,7 +822,11 @@ impl SmartPdfReaderApp {
             self.tabs[self.active_tab].word_cache.get(&page),
         ) {
             if let Some(book) = self.state.books.get(&key) {
-                if book.notes.iter().any(|n| n.page == page && n.span.is_some()) {
+                if book
+                    .notes
+                    .iter()
+                    .any(|n| n.page == page && n.span.is_some())
+                {
                     highlights::bake_page_highlights(
                         &mut tinted,
                         rw,
@@ -935,6 +952,7 @@ impl SmartPdfReaderApp {
             },
             cache_page: !explain
                 && (whole_page || (tab.selected_text.is_empty() && text == tab.page_text)),
+            engine: self.state.translator.engine_label(),
         };
         let epub = tab.epub.clone().filter(|_| target.cache_page);
         tab.translating = true;
@@ -947,44 +965,36 @@ impl SmartPdfReaderApp {
         let tx = self.bg_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = if let Some(chapter) = epub.as_ref().and_then(|book| book.chapter(target.page)) {
-                translate_chapter(&cfg, chapter, || false).and_then(|output| {
-                    output.ok_or_else(|| "No translatable chapter content.".to_owned())
-                })
-            } else {
-                translate_or_explain(&cfg, &text, explain)
-            };
+            let res =
+                if let Some(chapter) = epub.as_ref().and_then(|book| book.chapter(target.page)) {
+                    translate_chapter(&cfg, chapter, || false).and_then(|output| {
+                        output.ok_or_else(|| "No translatable chapter content.".to_owned())
+                    })
+                } else {
+                    translate_or_explain(&cfg, &text, explain)
+                };
             let _ = tx.send(BgEvent::Translated(target, res));
             ctx.request_repaint();
         });
     }
 
-    fn start_translation_queue(&mut self, ctx: &egui::Context) {
+    fn start_translation_queue(&mut self, ctx: &egui::Context, pages: Vec<usize>) {
         let Some(path) = self.tabs[self.active_tab].current_book.clone() else {
             return;
         };
         let key = path.to_string_lossy().into_owned();
         let epub = self.tabs[self.active_tab].epub.clone();
         let book = self.state.books.entry(key.clone()).or_default();
-        let cached = &book.translations;
-        let pages = translation_queue::upcoming_pages(
-            self.tabs[self.active_tab].page,
-            self.tabs[self.active_tab].page_count,
-            |page| cached.contains_key(&page),
-        );
         if pages.is_empty() {
-            self.status_msg = if epub.is_some() {
-                "No uncached chapters in the next five chapters."
-            } else {
-                "No uncached pages in the next five pages."
-            }
-            .to_owned();
+            self.status_msg = "These pages are already translated.".to_owned();
             return;
         }
         let ocr_pages = book.ocr_pages.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.translation_queue = Some(TranslationQueue {
             key,
+            engine: self.state.translator.engine_label(),
+            started: Instant::now(),
             cancelled: cancelled.clone(),
             done: 0,
             saved: 0,
@@ -1040,10 +1050,12 @@ impl SmartPdfReaderApp {
                 queue.done += 1;
                 if let Some(output) = result {
                     let book = self.state.books.entry(queue.key.clone()).or_default();
-                    if let std::collections::hash_map::Entry::Vacant(entry) =
-                        book.translations.entry(page)
+                    // A translation made by hand meanwhile with the same engine wins.
+                    if !book.translations.contains_key(&page)
+                        || book.translated_by.get(&page) != Some(&queue.engine)
                     {
-                        entry.insert(output.clone());
+                        book.translations.insert(page, output.clone());
+                        book.translated_by.insert(page, queue.engine.clone());
                         self.state_writer.save(&self.state, Some(page));
                         queue.pending_saves += 1;
                         if let Some(tab) = self.tabs.iter_mut().find(|tab| {
@@ -1058,6 +1070,7 @@ impl SmartPdfReaderApp {
                     }
                 }
             }
+            QueueUpdate::Failed(_) => queue.done += 1,
             QueueUpdate::Finished { cancelled, error } => queue.finished = Some((cancelled, error)),
         }
     }
@@ -1071,15 +1084,15 @@ impl SmartPdfReaderApp {
             let queue = self.translation_queue.take().unwrap();
             let (cancelled, error) = queue.finished.unwrap();
             self.status_msg = if let Some(error) = queue.save_error.or(error) {
-                format!("Pre-translation stopped: {error}")
-            } else if cancelled {
                 format!(
-                    "Pre-translation cancelled. Saved {} translation(s).",
+                    "Saved {} translation(s), but some pages failed. {error}",
                     queue.saved
                 )
+            } else if cancelled {
+                format!("Translation stopped. Saved {} translation(s).", queue.saved)
             } else {
                 format!(
-                    "Pre-translation finished. Saved {} translation(s).",
+                    "Translation finished. Saved {} translation(s).",
                     queue.saved
                 )
             };
@@ -1278,6 +1291,7 @@ impl SmartPdfReaderApp {
                 }
                 BgEvent::OcrReady { path, page, result } => self.apply_ocr(path, page, result),
                 BgEvent::Queue(update) => self.update_translation_queue(update),
+                BgEvent::AiSetup(event) => self.apply_ai_setup(event),
                 BgEvent::QueuePageSaved(page, result) => {
                     if let Some(queue) = &mut self.translation_queue {
                         queue.pending_saves -= 1;
@@ -1361,6 +1375,7 @@ impl SmartPdfReaderApp {
                         .or_default();
                     if index.is_some() || !book.translations.contains_key(&target.page) {
                         book.translations.insert(target.page, text);
+                        book.translated_by.insert(target.page, target.engine);
                         self.save_state();
                     }
                     if visible {
@@ -1873,8 +1888,7 @@ impl SmartPdfReaderApp {
         if self.tabs[self.active_tab].current_book.is_none() {
             return;
         }
-        if self.tabs[self.active_tab].epub.is_none()
-            && self.page_layout() == PageLayout::Continuous
+        if self.tabs[self.active_tab].epub.is_none() && self.page_layout() == PageLayout::Continuous
         {
             let tab = &mut self.tabs[self.active_tab];
             tab.canvas_offset.y = (tab.canvas_offset.y + delta_y).max(0.0);
@@ -1947,7 +1961,9 @@ impl SmartPdfReaderApp {
 }
 
 fn toc_has_children(entries: &[TocEntry], index: usize) -> bool {
-    entries.get(index + 1).is_some_and(|next| next.depth > entries[index].depth)
+    entries
+        .get(index + 1)
+        .is_some_and(|next| next.depth > entries[index].depth)
 }
 
 fn draw_persian(ui: &mut egui::Ui, text: &str) {
@@ -1995,6 +2011,7 @@ impl eframe::App for SmartPdfReaderApp {
         if let Some(queue) = &self.translation_queue {
             queue.cancelled.store(true, Ordering::Relaxed);
         }
+        libre::stop();
         self.save_state();
     }
 }
@@ -2054,55 +2071,57 @@ impl SmartPdfReaderApp {
             .show(ctx, |ui| {
                 self.draw_reader_toolbar(ctx, ui);
 
-            // Quick collapsible Eye-Protection palette strip (matching Academy Reading Comfort)
-            if self.tabs[self.active_tab].current_book.is_some() && self.eye_bar_open {
-                ui.separator();
-                self.draw_eye_care_controls(ctx, ui);
-            }
+                // Quick collapsible Eye-Protection palette strip (matching Academy Reading Comfort)
+                if self.tabs[self.active_tab].current_book.is_some() && self.eye_bar_open {
+                    ui.separator();
+                    self.draw_eye_care_controls(ctx, ui);
+                }
 
-            // 20-20-20 Eye-Rest reminder banner
-            if self.tabs[self.active_tab].current_book.is_some() && self.eye_rest_due {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.colored_label(
+                // 20-20-20 Eye-Rest reminder banner
+                if self.tabs[self.active_tab].current_book.is_some() && self.eye_rest_due {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
                         palette.accent,
                         "20-20-20 Eye Rest: Look at something 20 feet (6m) away for 20 seconds.",
                     );
-                    if ui.small_button("Done — Reset 20m Timer").clicked() {
-                        self.reading_clock.eye_rest = Duration::ZERO;
-                        self.eye_rest_due = false;
-                    }
-                });
-            }
+                        if ui.small_button("Done — Reset 20m Timer").clicked() {
+                            self.reading_clock.eye_rest = Duration::ZERO;
+                            self.eye_rest_due = false;
+                        }
+                    });
+                }
 
-            if self.tabs[self.active_tab].search_open {
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.label("Find in Book");
-                    let r = ui.text_edit_singleline(&mut self.tabs[self.active_tab].search_query);
-                    if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        || ui.button("Search").clicked()
-                    {
-                        self.trigger_search(ctx);
-                    }
-                    if !self.tabs[self.active_tab].search_hits.is_empty() {
-                        ui.label(format!(
-                            "Matches ({})",
-                            self.tabs[self.active_tab].search_hits.len()
-                        ));
-                        let mut jump_to = None;
-                        for &hit_page in self.tabs[self.active_tab].search_hits.iter().take(12) {
-                            if ui.small_button(format!("{hit_page}")).clicked() {
-                                jump_to = Some(hit_page);
+                if self.tabs[self.active_tab].search_open {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("Find in Book");
+                        let r =
+                            ui.text_edit_singleline(&mut self.tabs[self.active_tab].search_query);
+                        if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            || ui.button("Search").clicked()
+                        {
+                            self.trigger_search(ctx);
+                        }
+                        if !self.tabs[self.active_tab].search_hits.is_empty() {
+                            ui.label(format!(
+                                "Matches ({})",
+                                self.tabs[self.active_tab].search_hits.len()
+                            ));
+                            let mut jump_to = None;
+                            for &hit_page in self.tabs[self.active_tab].search_hits.iter().take(12)
+                            {
+                                if ui.small_button(format!("{hit_page}")).clicked() {
+                                    jump_to = Some(hit_page);
+                                }
+                            }
+                            if let Some(hit_page) = jump_to {
+                                self.jump_to(hit_page);
                             }
                         }
-                        if let Some(hit_page) = jump_to {
-                            self.jump_to(hit_page);
-                        }
-                    }
-                });
-            }
-        });
+                    });
+                }
+            });
 
         self.draw_tab_bar(ctx);
 
@@ -2157,13 +2176,8 @@ impl SmartPdfReaderApp {
                     }
                 }
                 if let Some(queue) = &self.translation_queue {
-                    let label = if queue.cancelled.load(Ordering::Relaxed) {
-                        "Cancelling pre-translation…".to_string()
-                    } else {
-                        format!("Pre-translating {}/{}", queue.done, queue.total)
-                    };
                     ui.separator();
-                    ui.label(label);
+                    ui.label(ai_setup::queue_label(queue));
                 }
                 if !self.status_msg.is_empty() {
                     if reading.is_some() {
@@ -2328,22 +2342,7 @@ impl SmartPdfReaderApp {
                                 }
                             });
 
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.add_enabled(
-                                    self.tabs[self.active_tab].current_book.is_some() && self.translation_queue.is_none(),
-                                    egui::Button::new(if self.tabs[self.active_tab].epub.is_some() { "Pre-translate next 5 chapters" } else { "Pre-translate next 5 pages" }),
-                                ).clicked() {
-                                    self.start_translation_queue(ctx);
-                                }
-                                if let Some(queue) = &self.translation_queue {
-                                    if ui.add_enabled(
-                                        !queue.cancelled.load(Ordering::Relaxed),
-                                        egui::Button::new("Cancel queue"),
-                                    ).clicked() {
-                                        queue.cancelled.store(true, Ordering::Relaxed);
-                                    }
-                                }
-                            });
+                            self.draw_queue_controls(ctx, ui);
 
                             ui.collapsing("Source text (edit or trim to translate a paragraph)", |ui| {
                                 egui::ScrollArea::vertical()
@@ -2403,106 +2402,9 @@ impl SmartPdfReaderApp {
                         SideTab::Notes => self.draw_notes(ui, palette),
                         SideTab::Vocab => self.draw_vocabulary(ui),
                         SideTab::Settings => {
-                            ui.label(RichText::new("Translation Backend").strong());
-                            let mut changed = false;
-                            changed |= ui
-                                .radio_value(
-                                    &mut self.state.translator.backend,
-                                    TranslatorBackend::OpenAiCompatible,
-                                    "OpenAI-Compatible LAN / Ollama (Recommended)",
-                                )
-                                .changed();
-                            changed |= ui
-                                .radio_value(
-                                    &mut self.state.translator.backend,
-                                    TranslatorBackend::LibreTranslate,
-                                    "LibreTranslate Offline (Zero-LLM, ~200 MB RAM)",
-                                )
-                                .changed();
-
-                            ui.separator();
-                            match self.state.translator.backend {
-                                TranslatorBackend::OpenAiCompatible => {
-                                    ui.label("Base URL:");
-                                    changed |= ui
-                                        .text_edit_singleline(&mut self.state.translator.openai_base_url)
-                                        .changed();
-                                    ui.label("Model (leave blank for auto /models discovery):");
-                                    changed |= ui
-                                        .text_edit_singleline(&mut self.state.translator.openai_model)
-                                        .changed();
-                                    ui.label("API Key (optional for local/LAN):");
-                                    changed |= ui
-                                        .text_edit_singleline(&mut self.state.translator.openai_api_key)
-                                        .changed();
-                                }
-                                TranslatorBackend::LibreTranslate => {
-                                    ui.label("LibreTranslate URL:");
-                                    changed |= ui
-                                        .text_edit_singleline(
-                                            &mut self.state.translator.libretranslate_url,
-                                        )
-                                        .changed();
-                                }
-                            }
-
-                            ui.separator();
-                            ui.label("Technical Term Style (Persian/English):");
-                            for style in PersianTermStyle::ALL {
-                                changed |= ui.radio_value(&mut self.state.translator.term_style, style, style.label()).changed();
-                            }
-
-                            ui.separator();
-                            ui.label(RichText::new("Study Data Backup & Restore").strong());
-                            ui.small(
-                                "Save or restore all bookmarks, highlights, notes, Persian translations, OCR pages, and vocabulary in one file.",
-                            );
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.button("Backup Study Data…").clicked() {
-                                    if let Some(dest) = rfd::FileDialog::new()
-                                        .set_file_name("betelgeuse-backup.json")
-                                        .add_filter("JSON Backup", &["json"])
-                                        .save_file()
-                                    {
-                                        self.save_state();
-                                        self.status_msg =
-                                            match storage::export_study_backup(&self.state, &dest) {
-                                                Ok(()) => format!(
-                                                    "Backed up {} book(s) & {} vocab word(s) to {}",
-                                                    self.state.books.len(),
-                                                    self.state.vocabulary.len(),
-                                                    dest.display()
-                                                ),
-                                                Err(err) => err,
-                                            };
-                                    }
-                                }
-                                if ui.button("Restore Backup…").clicked() {
-                                    if let Some(src) = rfd::FileDialog::new()
-                                        .add_filter("JSON Backup", &["json"])
-                                        .pick_file()
-                                    {
-                                        match storage::import_study_backup(&src) {
-                                            Ok(restored) => {
-                                                let books_n = restored.books.len();
-                                                let vocab_n = restored.vocabulary.len();
-                                                self.state = restored;
-                                                self.sync_eye_visuals(ctx);
-                                                self.invalidate_eye_textures();
-                                                self.save_state();
-                                                self.status_msg = format!(
-                                                    "Restored backup ({books_n} book(s), {vocab_n} vocab word(s))."
-                                                );
-                                            }
-                                            Err(err) => self.status_msg = err,
-                                        }
-                                    }
-                                }
-                            });
-
-                            if changed {
-                                self.save_state();
-                            }
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings-tab-scroll")
+                                .show(ui, |ui| self.draw_settings(ctx, ui));
                         }
                     }
                 });
@@ -2623,9 +2525,9 @@ impl SmartPdfReaderApp {
                                 } else {
                                     ui.add_space(16.0);
                                 }
-                                let mut text = RichText::new(
-                                    persian_bidi::reorder_line_for_egui(&entry.title),
-                                )
+                                let mut text = RichText::new(persian_bidi::reorder_line_for_egui(
+                                    &entry.title,
+                                ))
                                 .size(13.0);
                                 if selected || entry.depth == 0 {
                                     text = text.strong();
@@ -2873,7 +2775,10 @@ impl SmartPdfReaderApp {
                 ui.close_menu();
             }
             if ui
-                .selectable_label(self.state.eye_tone == EyeTone::OriginalColors, "Original Colors")
+                .selectable_label(
+                    self.state.eye_tone == EyeTone::OriginalColors,
+                    "Original Colors",
+                )
                 .on_hover_text("Display the PDF’s original colors on a dark background")
                 .clicked()
             {
@@ -3058,7 +2963,9 @@ fn install_ui_and_persian_fonts(ctx: &egui::Context) {
     );
     let mut code_fonts = fonts.families[&egui::FontFamily::Monospace].clone();
     code_fonts.push("Vazirmatn".to_owned());
-    fonts.families.insert(epub_view::code_font_family(), code_fonts);
+    fonts
+        .families
+        .insert(epub_view::code_font_family(), code_fonts);
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts
             .families

@@ -3,7 +3,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use crate::translator::TranslatorConfig;
 
@@ -37,7 +37,7 @@ pub fn recognize(path: &Path, page: usize, engine: OcrEngine) -> Result<String, 
 }
 
 fn run_tesseract(program: &Path, png: &[u8], language: &str) -> Result<String, String> {
-    let mut child = Command::new(program)
+    let mut child = crate::process::command(program)
         .args(["stdin", "stdout", "-l", language])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

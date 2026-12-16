@@ -411,6 +411,7 @@ mod tests {
                     path: destination,
                     page: 4,
                     cache_page: true,
+                    engine: "LibreTranslate".to_owned(),
                 },
                 Ok(translation.clone()),
             ),

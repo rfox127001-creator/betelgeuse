@@ -20,7 +20,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # The oldest supported image, so the program also starts on older Linux systems.
+          - os: ubuntu-22.04
             target_name: linux-x86_64
             bin_name: betelgeuse
             archive: betelgeuse-linux-x86_64.tar.gz
@@ -73,6 +74,16 @@ jobs:
           cp README.md LICENSE install.sh dist/betelgeuse/
           cp assets/betelgeuse.svg assets/betelgeuse.png dist/betelgeuse/assets/
           tar -czf "${{ matrix.archive }}" -C dist betelgeuse
+
+      - name: Verify the Linux archive installs without Rust
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          check="$(mktemp -d)"
+          tar -xzf "${{ matrix.archive }}" -C "$check"
+          HOME="$check/home" PATH=/usr/bin:/bin "$check/betelgeuse/install.sh"
+          test -x "$check/home/.local/bin/betelgeuse"
+          grep -q "^Exec=" "$check/home/.local/share/applications/betelgeuse.desktop"
 
       - name: Package Windows release archive
         if: runner.os == 'Windows'

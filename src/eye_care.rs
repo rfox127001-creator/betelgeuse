@@ -203,16 +203,23 @@ impl AutoSchedule {
     }
 }
 
+#[cfg(any(test, not(windows)))]
 fn parse_local_hour(output: &[u8]) -> Option<u8> {
     let hour = std::str::from_utf8(output).ok()?.trim().parse().ok()?;
     (hour <= 23).then_some(hour)
 }
 
+#[cfg(windows)]
 pub fn local_hour() -> Option<u8> {
-    let output = std::process::Command::new("date")
-        .arg("+%H")
-        .output()
-        .ok()?;
+    let mut now = unsafe { std::mem::zeroed() };
+    // SAFETY: GetLocalTime only writes the given structure.
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+    Some(now.wHour as u8)
+}
+
+#[cfg(not(windows))]
+pub fn local_hour() -> Option<u8> {
+    let output = crate::process::command("date").arg("+%H").output().ok()?;
     if output.status.success() {
         parse_local_hour(&output.stdout)
     } else {
@@ -310,7 +317,8 @@ pub fn analyze_page_rgba(rgba: &[u8], width: usize, height: usize) -> PageVisual
 
     let solid_dark: u32 = hist[0..=55].iter().sum();
     let mid_gray: u32 = hist[90..=185].iter().sum();
-    let has_thin_strokes = !is_faded_scan && solid_dark > 10 && mid_gray > solid_dark.saturating_mul(3);
+    let has_thin_strokes =
+        !is_faded_scan && solid_dark > 10 && mid_gray > solid_dark.saturating_mul(3);
 
     let wide_margins = if max_x > min_x {
         let used = (max_x - min_x) as f32 / width as f32;
@@ -376,12 +384,7 @@ pub fn recommend_best_eye_view(
             6,
             format!("Evening ({h:02}:00, {b}% screen)"),
         ),
-        (None, false, true) => (
-            EyeTone::GruvboxDark,
-            16,
-            6,
-            format!("Evening ({h:02}:00)"),
-        ),
+        (None, false, true) => (EyeTone::GruvboxDark, 16, 6, format!("Evening ({h:02}:00)")),
         (Some(b), false, false) if b < 72 => (
             EyeTone::SepiaBook,
             12,
@@ -394,12 +397,7 @@ pub fn recommend_best_eye_view(
             6,
             format!("Bright room ({b}% screen, {h:02}:00)"),
         ),
-        (None, false, false) => (
-            EyeTone::SageEyeRest,
-            10,
-            6,
-            format!("Daytime ({h:02}:00)"),
-        ),
+        (None, false, false) => (EyeTone::SageEyeRest, 10, 6, format!("Daytime ({h:02}:00)")),
     };
 
     let analysis = page.unwrap_or_default();

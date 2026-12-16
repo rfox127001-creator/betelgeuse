@@ -7,11 +7,11 @@ pub(crate) fn poppler_command(tool: &str) -> Command {
         if let Some(dir) = exe.parent() {
             let bundled = dir.join("poppler/Library/bin").join(format!("{tool}.exe"));
             if bundled.is_file() {
-                return Command::new(bundled);
+                return crate::process::command(bundled);
             }
         }
     }
-    Command::new(tool)
+    crate::process::command(tool)
 }
 
 #[derive(Debug, Clone)]
@@ -574,7 +574,7 @@ mod tests {
     #[ignore = "run beside the installed reader during Windows release verification"]
     fn opens_pdf_with_installed_tools() {
         let scratch = tempfile::tempdir().unwrap();
-        let pdf = scratch.path().join("first book.pdf");
+        let pdf = scratch.path().join("کتاب اول.pdf");
         std::fs::write(
             &pdf,
             include_bytes!("../tests/fixtures/one-page.pdf.fixture"),

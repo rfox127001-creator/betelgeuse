@@ -21,7 +21,7 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|path| {
         std::env::split_paths(&path)
             .filter(|dir| !dir.as_os_str().is_empty())
-            .map(|dir| dir.join(name))
+            .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
             .find(|candidate| executable(candidate))
     })
 }
@@ -35,6 +35,8 @@ enum Voice {
     },
     Espeak(PathBuf),
     Dispatcher(PathBuf),
+    /// The speech built into Windows, reached through PowerShell.
+    Windows(PathBuf),
 }
 
 fn select_voice(tool: impl Fn(&str) -> Option<PathBuf>, model: Option<PathBuf>) -> Option<Voice> {
@@ -48,6 +50,11 @@ fn select_voice(tool: impl Fn(&str) -> Option<PathBuf>, model: Option<PathBuf>) 
     tool("espeak-ng")
         .map(Voice::Espeak)
         .or_else(|| tool("spd-say").map(Voice::Dispatcher))
+        .or_else(|| {
+            cfg!(windows)
+                .then(|| tool("powershell").map(Voice::Windows))
+                .flatten()
+        })
 }
 
 fn clean_text(text: &str) -> String {
@@ -60,7 +67,7 @@ fn clean_text(text: &str) -> String {
 }
 
 fn dispatcher_command(program: &Path) -> Command {
-    let mut command = Command::new(program);
+    let mut command = crate::process::command(program);
     command.args([
         "--application-name",
         "betelgeuse",
@@ -85,7 +92,7 @@ fn speech_command(
     let language = if persian { "fa" } else { "en" };
     match voice {
         Voice::Espeak(program) => {
-            let mut command = Command::new(program);
+            let mut command = crate::process::command(program);
             let rate = (175.0 * speed).round() as u32;
             command.args(["--stdin", "-v", language, "-s", &rate.to_string()]);
             command
@@ -104,8 +111,15 @@ fn speech_command(
             ]);
             command
         }
+        Voice::Windows(program) => {
+            let mut command = crate::process::command(program);
+            let rate = ((speed - 1.0) * 10.0).round() as i32;
+            command.args(["-NoProfile", "-NonInteractive", "-Command"]);
+            command.arg(windows_speech_script(rate, ""));
+            command
+        }
         Voice::Piper { program, model, .. } => {
-            let mut command = Command::new(program);
+            let mut command = crate::process::command(program);
             command
                 .arg("-m")
                 .arg(model)
@@ -115,6 +129,16 @@ fn speech_command(
             command
         }
     }
+}
+
+/// The book text arrives on standard input, so it is never part of the script.
+fn windows_speech_script(rate: i32, setup: &str) -> String {
+    format!(
+        "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Speech; \
+         $in=New-Object IO.StreamReader([Console]::OpenStandardInput(),[Text.Encoding]::UTF8); \
+         $voice=New-Object System.Speech.Synthesis.SpeechSynthesizer; {setup} \
+         $voice.Rate={rate}; $voice.Speak($in.ReadToEnd())"
+    )
 }
 
 struct Speech {
@@ -148,6 +172,11 @@ impl ReadAloud {
             return Err("Select text or open a page with readable text.".to_owned());
         }
         let persian = text.chars().any(crate::persian_bidi::is_persian_arabic);
+        if persian && matches!(voice, Voice::Windows(_)) {
+            return Err(
+                "Windows has no Persian voice. Install espeak-ng to hear Persian.".to_owned(),
+            );
+        }
         let wav = if matches!(voice, Voice::Piper { .. }) {
             Some(
                 tempfile::Builder::new()
@@ -205,7 +234,7 @@ impl ReadAloud {
         if let Voice::Piper { player, .. } = &speech.voice {
             if !speech.playing_wav {
                 let wav = speech.wav.as_ref().expect("Piper audio file");
-                speech.child = Command::new(player)
+                speech.child = crate::process::command(player)
                     .arg("-q")
                     .arg(wav.path())
                     .stdin(Stdio::null())
@@ -351,6 +380,19 @@ impl super::SmartPdfReaderApp {
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_speech_reads_standard_input() {
+        let mut child = crate::process::command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(windows_speech_script(2, "$voice.SetOutputToNull();"))
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"Hello.").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
 
     #[test]
     fn chooses_a_configured_piper_or_an_available_local_engine() {
