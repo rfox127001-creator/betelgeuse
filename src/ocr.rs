@@ -126,6 +126,25 @@ mod tests {
 }
 
 impl super::SmartPdfReaderApp {
+    /// The page is a picture: it has almost no text and nobody has run OCR on it.
+    pub(super) fn page_is_scanned(&self) -> bool {
+        let tab = &self.tabs[self.active_tab];
+        let recognized = self
+            .current_key_str()
+            .and_then(|key| self.state.books.get(&key))
+            .is_some_and(|book| book.ocr_pages.contains_key(&tab.page));
+        tab.epub.is_none()
+            && !recognized
+            && tab.extracted_text_ready
+            && tab
+                .page_text
+                .chars()
+                .filter(|ch| !ch.is_whitespace())
+                .take(20)
+                .count()
+                < 20
+    }
+
     pub(super) fn draw_ocr_controls(
         &mut self,
         ctx: &eframe::egui::Context,
@@ -148,15 +167,7 @@ impl super::SmartPdfReaderApp {
             .books
             .get(path.to_string_lossy().as_ref())
             .and_then(|book| book.ocr_pages.get(&page));
-        let scanned = cached.is_none()
-            && tab.extracted_text_ready
-            && tab
-                .page_text
-                .chars()
-                .filter(|ch| !ch.is_whitespace())
-                .take(20)
-                .count()
-                < 20;
+        let scanned = self.page_is_scanned();
         let run = ui
             .horizontal_wrapped(|ui| {
                 if let Some(text) = cached {

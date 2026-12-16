@@ -1,6 +1,6 @@
 [package]
 name = "betelgeuse"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 description = "Betelgeuse — a fast, zero-browser native Rust PDF & EPUB reader with 20 Eye-Care themes, Auto Best View, true Multiply highlights, and Persian RTL translation."

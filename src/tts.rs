@@ -291,9 +291,16 @@ fn spawn_speech(voice: &Voice, speed: f32, persian: bool, text: String) -> Resul
 use eframe::egui;
 use std::time::Duration;
 
+/// Persian listening that continues from page to page.
+pub struct Listening {
+    /// The next page to read.
+    page: usize,
+    requested: Option<usize>,
+}
+
 impl super::SmartPdfReaderApp {
     pub(super) fn stop_read_aloud(&mut self) {
-        self.listening_to_book = false;
+        self.listening = None;
         if self.read_aloud.is_running() {
             self.read_aloud.stop();
             if self.status_msg == "Reading aloud…" {
@@ -302,93 +309,169 @@ impl super::SmartPdfReaderApp {
         }
     }
 
-    /// Reads the saved Persian translation and continues with the next translated pages.
-    fn listen_persian(&mut self, ctx: &egui::Context) {
-        let tab = &self.tabs[self.active_tab];
-        let saved = self
-            .current_key_str()
-            .and_then(|key| self.state.books.get(&key))
-            .and_then(|book| book.translations.get(&tab.page));
-        let whole_page = saved.is_some();
-        let text = saved.unwrap_or(&tab.translation_output);
-        self.status_msg = match self.read_aloud.start(text, self.state.tts_speed) {
-            Ok(()) => {
-                self.listening_to_book = whole_page;
-                "Reading aloud…".to_owned()
-            }
-            Err(error) => error,
-        };
-        ctx.request_repaint();
+    fn saved_translation(&self, page: usize) -> Option<&String> {
+        let key = self.current_key_str()?;
+        self.state.books.get(&key)?.translations.get(&page)
     }
 
-    pub(super) fn continue_listening(&mut self, ctx: &egui::Context) {
-        let tab = &self.tabs[self.active_tab];
-        let book = self
-            .current_key_str()
-            .and_then(|key| self.state.books.get(&key));
-        // Empty pages have no translation, so look a little further.
-        let next = (tab.page + 1..=tab.page_count.min(tab.page + 3))
-            .find(|page| book.is_some_and(|book| book.translations.contains_key(page)));
-        match next {
-            Some(page) => {
-                self.change_location(page, true, true);
-                self.listen_persian(ctx);
+    pub(super) fn listen_persian(&mut self, ctx: &egui::Context) {
+        self.read_aloud.stop();
+        self.listening = Some(Listening {
+            page: self.tabs[self.active_tab].page,
+            requested: None,
+        });
+        self.advance_listening(ctx);
+    }
+
+    /// Moves Persian listening one step: translate a page, wait for it, or read it.
+    pub(super) fn advance_listening(&mut self, ctx: &egui::Context) {
+        let Some(mut listening) = self.listening.take() else {
+            return;
+        };
+        let count = self.tabs[self.active_tab].page_count;
+        loop {
+            let page = listening.page;
+            if page > count {
+                self.status_msg = "The book is finished.".to_owned();
+                return;
             }
-            None => {
-                self.listening_to_book = false;
-                self.status_msg = "The next page has no Persian translation yet.".to_owned();
+            if let Some(text) = self.saved_translation(page).cloned() {
+                listening.page += 1;
+                if spoken_text(&text).trim().is_empty() {
+                    continue;
+                }
+                if page != self.tabs[self.active_tab].page {
+                    self.change_location(page, true, true);
+                }
+                self.status_msg = match self.read_aloud.start(&text, self.state.tts_speed) {
+                    Ok(()) => "Reading aloud…".to_owned(),
+                    Err(error) => error,
+                };
+                if self.read_aloud.is_running() {
+                    self.listening = Some(listening);
+                }
+                return;
             }
+            if self.translation_queue.is_some() {
+                self.status_msg = format!("Translating page {page} to read it aloud…");
+                self.listening = Some(listening);
+                return;
+            }
+            if listening.requested == Some(page) {
+                if self.translation_failed {
+                    // The reason is already in the status line.
+                    return;
+                }
+                listening.page += 1; // An empty page has nothing to translate.
+                continue;
+            }
+            self.request_listening_page(ctx, &mut listening, count);
         }
     }
 
-    pub(super) fn draw_listen_persian(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.read_aloud.is_running() {
-            if ui.button("Stop").on_hover_text("Stop Read Aloud").clicked() {
+    /// Translates the next page while this one is being read. The queue of this page can still
+    /// be closing when reading starts, so this runs until the request is accepted.
+    pub(super) fn prepare_next_page(&mut self, ctx: &egui::Context) {
+        let Some(mut listening) = self.listening.take() else {
+            return;
+        };
+        if listening.requested != Some(listening.page) {
+            let count = self.tabs[self.active_tab].page_count;
+            self.request_listening_page(ctx, &mut listening, count);
+        }
+        self.listening = Some(listening);
+    }
+
+    fn request_listening_page(
+        &mut self,
+        ctx: &egui::Context,
+        listening: &mut Listening,
+        count: usize,
+    ) {
+        let page = listening.page;
+        if page <= count
+            && self.translation_queue.is_none()
+            && self.saved_translation(page).is_none()
+        {
+            listening.requested = Some(page);
+            self.start_translation_queue(ctx, vec![page]);
+        }
+    }
+
+    /// The one toolbar button for hearing the book in Persian.
+    pub(super) fn draw_listen_button(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        accent: egui::Color32,
+    ) {
+        if self.read_aloud.is_running() || self.listening.is_some() {
+            if ui
+                .add(super::main_button("Stop", true, accent))
+                .on_hover_text("Stop Read Aloud")
+                .clicked()
+            {
                 self.stop_read_aloud();
             }
             return;
         }
-        if self.installing_voice {
-            ui.label("Getting the Persian voice…");
-            return;
-        }
-        let has_text = !self.tabs[self.active_tab]
-            .translation_output
-            .trim()
-            .is_empty();
         if ui
-            .add_enabled(has_text, egui::Button::new("Listen in Persian"))
-            .on_hover_text("Read the translation aloud and continue with the next translated pages")
+            .add_enabled(
+                !self.installing_voice,
+                super::main_button("Listen", false, accent),
+            )
+            .on_hover_text(
+                "Read in Persian from this page on. Pages without a translation are translated first.",
+            )
+            .on_disabled_hover_text("Getting the Persian voice…")
             .clicked()
         {
-            self.listen_persian(ctx);
+            let voice_ready = *self
+                .persian_voice
+                .get_or_insert_with(|| crate::piper::find(true).is_some());
+            if voice_ready || !crate::piper::can_install() {
+                self.listen_persian(ctx);
+            } else {
+                self.ask_for_voice = true;
+            }
         }
-        let voice_missing = !*self
-            .persian_voice
-            .get_or_insert_with(|| crate::piper::find(true).is_some());
-        if voice_missing
-            && crate::piper::can_install()
-            && ui
-                .button("Get Persian voice")
-                .on_hover_text(
-                    "Downloads a natural voice once (about 90 MB). After that it works offline.",
-                )
-                .clicked()
-        {
-            self.installing_voice = true;
-            let (tx, ctx) = (self.bg_tx.clone(), ctx.clone());
-            std::thread::spawn(move || {
-                let _ = tx.send(super::BgEvent::VoiceInstalled(crate::piper::install()));
-                ctx.request_repaint();
+    }
+
+    pub(super) fn draw_voice_question(&mut self, ctx: &egui::Context) {
+        if !self.ask_for_voice {
+            return;
+        }
+        egui::Window::new("Persian voice")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label("Listening needs a Persian voice.");
+                ui.label("It is downloaded once (about 90 MB) and then works offline.");
+                ui.horizontal(|ui| {
+                    if ui.button("Download").clicked() {
+                        self.ask_for_voice = false;
+                        self.installing_voice = true;
+                        self.status_msg = "Getting the Persian voice…".to_owned();
+                        let (tx, ctx) = (self.bg_tx.clone(), ctx.clone());
+                        std::thread::spawn(move || {
+                            let _ =
+                                tx.send(super::BgEvent::VoiceInstalled(crate::piper::install()));
+                            ctx.request_repaint();
+                        });
+                    }
+                    if ui.button("Not now").clicked() {
+                        self.ask_for_voice = false;
+                    }
+                });
             });
-        }
     }
 
     pub(super) fn apply_voice_install(&mut self, result: Result<(), String>) {
         self.installing_voice = false;
         self.persian_voice = None;
         self.status_msg = match result {
-            Ok(()) => "The Persian voice is ready. Press Listen in Persian.".to_owned(),
+            Ok(()) => "The Persian voice is ready. Press Listen.".to_owned(),
             Err(error) => error,
         };
     }
@@ -399,8 +482,8 @@ impl super::SmartPdfReaderApp {
                 self.stop_read_aloud();
             }
         } else if ui
-            .button("Listen")
-            .on_hover_text("Read selection or page aloud")
+            .button("Listen to original")
+            .on_hover_text("Read the selected text or this page in its own language")
             .clicked()
         {
             let tab = &self.tabs[self.active_tab];
@@ -431,12 +514,16 @@ impl super::SmartPdfReaderApp {
     }
 
     pub(super) fn poll_read_aloud(&mut self, ctx: &egui::Context) {
-        let was_running = self.read_aloud.is_running();
         if let Err(error) = self.read_aloud.poll() {
             self.stop_read_aloud();
             self.status_msg = error;
-        } else if was_running && !self.read_aloud.is_running() && self.listening_to_book {
-            self.continue_listening(ctx);
+        } else if self.listening.is_some() {
+            if self.read_aloud.is_running() {
+                self.prepare_next_page(ctx);
+            } else {
+                self.advance_listening(ctx);
+                ctx.request_repaint_after(Duration::from_millis(300));
+            }
         } else if !self.read_aloud.is_running() && self.status_msg == "Reading aloud…" {
             self.status_msg.clear();
         }

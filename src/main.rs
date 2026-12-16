@@ -190,8 +190,10 @@ struct SmartPdfReaderApp {
     active_tab: usize,
     next_document_id: u64,
     read_aloud: tts::ReadAloud,
-    listening_to_book: bool,
+    listening: Option<tts::Listening>,
+    translation_failed: bool,
     installing_voice: bool,
+    ask_for_voice: bool,
     persian_voice: Option<bool>,
     ocr_tool: Option<PathBuf>,
     ocr_jobs: HashSet<(PathBuf, usize)>,
@@ -224,6 +226,13 @@ struct SmartPdfReaderApp {
     // Background worker channel
     bg_tx: mpsc::Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
+}
+
+/// The outlined style of the two main actions in the toolbar.
+fn main_button(label: &str, selected: bool, accent: Color32) -> egui::Button<'_> {
+    egui::Button::new(label)
+        .selected(selected)
+        .stroke(Stroke::new(1.5_f32, accent))
 }
 
 impl SmartPdfReaderApp {
@@ -279,8 +288,10 @@ impl SmartPdfReaderApp {
             active_tab: 0,
             next_document_id: 0,
             read_aloud: tts::ReadAloud::default(),
-            listening_to_book: false,
+            listening: None,
+            translation_failed: false,
             installing_voice: false,
+            ask_for_voice: false,
             persian_voice: None,
             ocr_tool: tts::find_tool("tesseract"),
             ocr_jobs: HashSet::new(),
@@ -986,6 +997,19 @@ impl SmartPdfReaderApp {
         });
     }
 
+    /// Translates the open page unless its translation is saved or on the way.
+    pub(crate) fn translate_open_page(&mut self, ctx: &egui::Context) {
+        let tab = &self.tabs[self.active_tab];
+        let page = tab.page;
+        let saved = self
+            .current_key_str()
+            .and_then(|key| self.state.books.get(&key))
+            .is_some_and(|book| book.translations.contains_key(&page));
+        if !saved && !tab.translating && self.translation_queue.is_none() {
+            self.start_translation_queue(ctx, vec![page]);
+        }
+    }
+
     fn start_translation_queue(&mut self, ctx: &egui::Context, pages: Vec<usize>) {
         let Some(path) = self.tabs[self.active_tab].current_book.clone() else {
             return;
@@ -1091,6 +1115,7 @@ impl SmartPdfReaderApp {
         if complete {
             let queue = self.translation_queue.take().unwrap();
             let (cancelled, error) = queue.finished.unwrap();
+            self.translation_failed = cancelled || error.is_some() || queue.save_error.is_some();
             self.status_msg = if let Some(error) = queue.save_error.or(error) {
                 format!(
                     "Saved {} translation(s), but some pages failed. {error}",
@@ -2332,13 +2357,9 @@ impl SmartPdfReaderApp {
 
                     match self.side_tab {
                         SideTab::Translate => {
-                            self.draw_dictionary(ui);
-                            ui.separator();
-                            self.draw_ocr_controls(ctx, ui);
-
                             ui.horizontal_wrapped(|ui| {
                                 if ui
-                                    .add_enabled(!self.tabs[self.active_tab].translating, egui::Button::new(if self.tabs[self.active_tab].epub.is_some() { "Translate Chapter / Text" } else { "Translate Page / Text" }))
+                                    .add_enabled(!self.tabs[self.active_tab].translating, egui::Button::new(if self.tabs[self.active_tab].epub.is_some() { "Translate Chapter" } else { "Translate Page" }))
                                     .clicked()
                                 {
                                     self.trigger_translation(ctx, false);
@@ -2352,8 +2373,19 @@ impl SmartPdfReaderApp {
                             });
 
                             self.draw_queue_controls(ctx, ui);
+                            if self.page_is_scanned() {
+                                self.draw_ocr_controls(ctx, ui);
+                            }
 
-                            ui.collapsing("Source text (edit or trim to translate a paragraph)", |ui| {
+                            ui.collapsing("More", |ui| {
+                                self.draw_dictionary(ui);
+                                ui.separator();
+                                self.draw_next_pages(ctx, ui);
+                                if !self.page_is_scanned() {
+                                    self.draw_ocr_controls(ctx, ui);
+                                }
+                                ui.separator();
+                                ui.label("Text to translate (you can shorten it)");
                                 egui::ScrollArea::vertical()
                                     .id_salt(("src-text-scroll", document_id))
                                     .max_height(130.0)
@@ -2379,7 +2411,6 @@ impl SmartPdfReaderApp {
                                     ctx.copy_text(self.tabs[self.active_tab].translation_output.clone());
                                     self.status_msg = "Copied Persian translation to clipboard.".to_string();
                                 }
-                                self.draw_listen_persian(ui, ctx);
 });
                             ui.add_space(4.0);
 
@@ -2396,7 +2427,7 @@ impl SmartPdfReaderApp {
                                             if self.tabs[self.active_tab].translation_output.trim().is_empty() {
                                                 ui.colored_label(
                                                     palette.muted,
-                                                    "Select text on the PDF or click 'Translate Page / Text' to see connected RTL Persian here.",
+                                                    "Select text on the PDF or press Translate to see the Persian here.",
                                                 );
                                             } else {
                                                 draw_persian(ui, &self.tabs[self.active_tab].translation_output);
@@ -2433,6 +2464,7 @@ impl SmartPdfReaderApp {
                 }
             });
         self.draw_selection_popup(ctx);
+        self.draw_voice_question(ctx);
     }
 
     fn draw_contents(&mut self, ui: &mut egui::Ui, palette: ThemePalette) {
@@ -2625,12 +2657,8 @@ impl SmartPdfReaderApp {
             {
                 self.navigate(true);
             }
-            if ui
-                .selectable_label(self.tabs[self.active_tab].search_open, "Find")
-                .on_hover_text("Find in book (Ctrl+F)")
-                .clicked()
-            {
-                self.tabs[self.active_tab].search_open = !self.tabs[self.active_tab].search_open;
+            if !compact {
+                self.draw_find_toggle(ui);
             }
             if !is_epub && !compact {
                 ui.separator();
@@ -2640,32 +2668,26 @@ impl SmartPdfReaderApp {
             if !compact {
                 ui.separator();
             }
-            ui.toggle_value(
-                &mut self.tabs[self.active_tab].bilingual_split,
-                if compact { "Split" } else { "Bilingual Split" },
-            )
-            .on_hover_text("Show the Persian translation beside the original");
+            let accent = self.current_eye_profile().tone.palette().accent;
+            let split = self.tabs[self.active_tab].bilingual_split;
             if ui
-                .selectable_label(
-                    self.side_open && !self.tabs[self.active_tab].bilingual_split,
-                    if compact { "Study" } else { "Study Panel" },
-                )
-                .on_hover_text("Open Translation, Eye Care, Notes and AI Setup")
+                .add(main_button("Translate", split, accent))
+                .on_hover_text("Show this page in Persian beside the original")
                 .clicked()
             {
-                if self.tabs[self.active_tab].bilingual_split {
-                    self.tabs[self.active_tab].bilingual_split = false;
-                    self.side_open = true;
-                } else {
-                    self.side_open = !self.side_open;
+                self.tabs[self.active_tab].bilingual_split = !split;
+                if !split {
+                    self.translate_open_page(ctx);
                 }
             }
-            ui.menu_button("Tools", |ui| self.draw_reader_tools(ctx, ui));
-            if self.read_aloud.is_running()
-                && ui.button("Stop").on_hover_text("Stop Read Aloud").clicked()
-            {
-                self.stop_read_aloud();
+            self.draw_listen_button(ui, ctx, accent);
+            if !compact {
+                ui.separator();
             }
+            if !compact {
+                self.draw_study_toggle(ui);
+            }
+            ui.menu_button("Tools", |ui| self.draw_reader_tools(ctx, ui, compact));
         });
     }
 
@@ -2830,7 +2852,39 @@ impl SmartPdfReaderApp {
         }
     }
 
-    fn draw_reader_tools(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+    fn draw_study_toggle(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .selectable_label(
+                self.side_open && !self.tabs[self.active_tab].bilingual_split,
+                "Study",
+            )
+            .on_hover_text("Open Translation, Eye Care, Notes and AI Setup")
+            .clicked()
+        {
+            if self.tabs[self.active_tab].bilingual_split {
+                self.tabs[self.active_tab].bilingual_split = false;
+                self.side_open = true;
+            } else {
+                self.side_open = !self.side_open;
+            }
+        }
+    }
+
+    fn draw_find_toggle(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .selectable_label(self.tabs[self.active_tab].search_open, "Find")
+            .on_hover_text("Find in book (Ctrl+F)")
+            .clicked()
+        {
+            self.tabs[self.active_tab].search_open = !self.tabs[self.active_tab].search_open;
+        }
+    }
+
+    fn draw_reader_tools(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, compact: bool) {
+        if compact {
+            self.draw_study_toggle(ui);
+            self.draw_find_toggle(ui);
+        }
         for (forward, label, shortcut) in
             [(false, "Back", "Alt+Left"), (true, "Forward", "Alt+Right")]
         {

@@ -516,14 +516,20 @@ fn compact_toolbar_keeps_navigation_visible_and_groups_book_actions() {
     ui.frame(&mut test.app, vec![]);
     let frame = ui.frame(&mut test.app, vec![]);
     let contents = locate_label(&frame, "Contents").unwrap();
-    for label in ["Find", "View", "Split", "Study", "Tools"] {
+    for label in ["View", "Translate", "Listen", "Tools"] {
         let position = locate_label(&frame, label).unwrap();
         assert!(
             (position.y - contents.y).abs() < 6.0,
             "{label}: {position:?}"
         );
     }
-    for label in ["Fullscreen", "Fit Width", "Listen", "Bookmark"] {
+    for label in [
+        "Find",
+        "Fullscreen",
+        "Fit Width",
+        "Listen to original",
+        "Bookmark",
+    ] {
         assert!(locate_label(&frame, label).is_none());
     }
 
@@ -680,7 +686,7 @@ fn toolbar_toggle_opens_the_split_and_divider_can_be_dragged() {
     let mut ui = ReaderUi::new(test.ctx.clone());
     let _ = ui.frame(&mut test.app, vec![]);
     let frame = ui.frame(&mut test.app, vec![]);
-    let toggle = locate_label(&frame, "Bilingual Split").unwrap();
+    let toggle = locate_label(&frame, "Translate").unwrap();
     let frame = ui.click(&mut test.app, toggle);
     let original = locate_label(&frame, "Persian").expect("Right reading pane");
     assert!(test.app.tabs[0].bilingual_split);
@@ -805,18 +811,58 @@ fn whole_book_asks_before_it_starts() {
 }
 
 #[test]
-fn listening_continues_with_the_next_translated_page() {
+fn listening_skips_empty_pages_waits_for_translation_and_stops_on_failure() {
     let mut test = ReaderTest::new("listen-book", false);
     let key = test.app.current_key_str().unwrap();
-    test.app.tabs[test.app.active_tab].page_count = 4;
+    test.app.tabs[test.app.active_tab].page_count = 2;
     test.app.tabs[test.app.active_tab].page = 1;
+    // Pages without letters start no speech program, so the test needs no sound.
     let book = test.app.state.books.entry(key).or_default();
-    // Text without letters starts no speech program, so the test needs no sound.
-    book.translations = [(1, "۱".to_owned()), (3, "۳".to_owned())].into();
-    test.app.listening_to_book = true;
-    test.app.continue_listening(&test.ctx);
-    assert_eq!(test.app.tabs[test.app.active_tab].page, 3);
-    test.app.continue_listening(&test.ctx);
-    assert_eq!(test.app.tabs[test.app.active_tab].page, 3);
-    assert!(!test.app.listening_to_book);
+    book.translations = [(1, "۱".to_owned()), (2, "۲".to_owned())].into();
+    test.app.listen_persian(&test.ctx);
+    assert!(test.app.listening.is_none());
+    assert_eq!(test.app.status_msg, "The book is finished.");
+
+    let key = test.app.current_key_str().unwrap();
+    test.app
+        .state
+        .books
+        .get_mut(&key)
+        .unwrap()
+        .translations
+        .remove(&2);
+    // test.pdf does not exist, so its translation fails without using a server.
+    test.app.listen_persian(&test.ctx);
+    assert!(test.app.listening.is_some() && test.app.translation_queue.is_some());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while test.app.translation_queue.is_some() && Instant::now() < deadline {
+        test.app.poll_background(&test.ctx);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    test.app.advance_listening(&test.ctx);
+    assert!(test.app.listening.is_none());
+    assert!(
+        test.app.status_msg.contains("Page 2"),
+        "{}",
+        test.app.status_msg
+    );
+}
+
+#[test]
+fn the_next_page_is_prepared_once_the_queue_of_this_page_has_closed() {
+    let mut test = ReaderTest::new("listen-ahead", false);
+    test.app.tabs[0].page_count = 3;
+    test.app.tabs[0].page = 1;
+    test.app.start_translation_queue(&test.ctx, vec![1]);
+    test.app.listen_persian(&test.ctx);
+    // The queue of page 1 is still open: nothing new may start.
+    test.app.prepare_next_page(&test.ctx);
+    assert_eq!(test.app.translation_queue.as_ref().unwrap().total, 1);
+    test.app.translation_queue = None;
+    test.app.prepare_next_page(&test.ctx);
+    assert!(test.app.translation_queue.is_some());
+    // The same page is asked for only once.
+    test.app.translation_queue = None;
+    test.app.prepare_next_page(&test.ctx);
+    assert!(test.app.translation_queue.is_none());
 }

@@ -64,22 +64,24 @@ Extract `betelgeuse-linux-x86_64.tar.gz` and run `./install.sh` inside the folde
 
 ## Set Up Translation
 
-Open **Study Panel → AI Setup**.
+Open **Study → AI Setup** (in a narrow window, Study is in the **Tools** menu).
 
 1. **An AI on this computer:** start Ollama or LM Studio and press **Find AI on this computer**.
-2. **An AI on your home network:** type its address, such as `http://server-name:8080`, then press **Load Models**.
+2. **An AI on your home network:** open **Address, key and model**, type the address, such as `http://server-name:8080`, then press **Load Models**.
 3. **An internet service:** choose it from the list and enter your API key. The page text is sent to that service, and the service can charge for it.
 4. **No AI:** choose LibreTranslate. Install it once with `pip install libretranslate`.
 
 Press **Test Translation** to check your choice. The API key is stored in Betelgeuse's settings file on your computer and is left out of backups.
 
-To translate a whole book, open the **Translate** tab and press **Translate whole book**. If you change to a better engine later, tick **Replace translations made by another engine**.
+Press **Translate** in the toolbar to see the page in Persian beside the original. To translate a whole book, press **Translate whole book**. If you change to a better engine later, tick **Replace translations made by another engine**.
 
 ## Listen to a Book in Persian
 
-1. Translate the page or the whole book.
-2. Press **Get Persian voice** in the Translate tab. It downloads the voice once (about 90 MB) and then works offline on Linux and Windows.
-3. Press **Listen in Persian**. Reading continues with the next translated pages until you press **Stop**. Code is skipped.
+Press **Listen** in the toolbar. Betelgeuse translates the page if needed, reads it aloud, and prepares the next page meanwhile. It continues until you press **Stop**. Code is skipped.
+
+The first time, it asks to download a Persian voice (about 90 MB). After that it works offline on Linux and Windows.
+
+**Listen to original** in the Tools menu reads the text in the language of the book.
 
 The voice is `fa_IR-reza_ibrahim` (CC0) from [Piper voices](https://huggingface.co/rhasspy/piper-voices). You can put another `fa_*.onnx` voice and its `.json` file in the `voices` folder beside Betelgeuse's `state.json`.
 

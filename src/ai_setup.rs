@@ -124,12 +124,13 @@ impl SmartPdfReaderApp {
         }
 
         ui.separator();
-        ui.label("Technical Term Style (Persian/English):");
-        for style in PersianTermStyle::ALL {
-            changed |= ui
-                .radio_value(&mut self.state.translator.term_style, style, style.label())
-                .changed();
-        }
+        ui.collapsing("Technical words (Persian or English)", |ui| {
+            for style in PersianTermStyle::ALL {
+                changed |= ui
+                    .radio_value(&mut self.state.translator.term_style, style, style.label())
+                    .changed();
+            }
+        });
         ui.collapsing("Glossary (fixed translations)", |ui| {
             ui.small("One per line: english word = Persian word");
             changed |= ui
@@ -145,8 +146,7 @@ impl SmartPdfReaderApp {
             }
         });
 
-        ui.separator();
-        self.draw_backup(ctx, ui);
+        ui.collapsing("Backup and restore", |ui| self.draw_backup(ctx, ui));
         if changed {
             self.save_state();
         }
@@ -193,29 +193,26 @@ impl SmartPdfReaderApp {
             }
         });
         let translator = &mut self.state.translator;
-        ui.label("Server address:");
-        changed |= ui
-            .text_edit_singleline(&mut translator.openai_base_url)
-            .changed();
-        ui.label("API key (empty for your own computer):");
-        changed |= ui
-            .add(egui::TextEdit::singleline(&mut translator.openai_api_key).password(true))
-            .changed();
-        ui.label("Model (empty: the first one of the server):");
-        changed |= ui
-            .text_edit_singleline(&mut translator.openai_model)
-            .changed();
-        if !self.ai_setup.models.is_empty() {
-            egui::ComboBox::from_id_salt("ai-model")
-                .selected_text("Choose a model")
-                .show_ui(ui, |ui| {
-                    for model in &self.ai_setup.models {
-                        changed |= ui
-                            .selectable_value(&mut translator.openai_model, model.clone(), model)
-                            .changed();
-                    }
-                });
-        }
+        // A server without a ready address or key cannot work, so its fields start open.
+        let needs_details = current == "Other server"
+            || (translator.internet_host().is_some() && translator.openai_api_key.is_empty());
+        egui::CollapsingHeader::new("Address, key and model")
+            .id_salt(("ai-details", current))
+            .default_open(needs_details)
+            .show(ui, |ui| {
+                ui.label("Server address:");
+                changed |= ui
+                    .text_edit_singleline(&mut translator.openai_base_url)
+                    .changed();
+                ui.label("API key (empty for your own computer):");
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut translator.openai_api_key).password(true))
+                    .changed();
+                ui.label("Model (empty: the first one of the server):");
+                changed |= ui
+                    .text_edit_singleline(&mut translator.openai_model)
+                    .changed();
+            });
         if ui
             .add_enabled(!self.ai_setup.busy, egui::Button::new("Load Models"))
             .clicked()
@@ -228,11 +225,26 @@ impl SmartPdfReaderApp {
                 AiSetupEvent::Models(ai_server::list_models(&base, &key))
             });
         }
+        let translator = &mut self.state.translator;
+        if !self.ai_setup.models.is_empty() {
+            egui::ComboBox::from_id_salt("ai-model")
+                .selected_text(if translator.openai_model.is_empty() {
+                    "Choose a model"
+                } else {
+                    translator.openai_model.as_str()
+                })
+                .show_ui(ui, |ui| {
+                    for model in &self.ai_setup.models {
+                        changed |= ui
+                            .selectable_value(&mut translator.openai_model, model.clone(), model)
+                            .changed();
+                    }
+                });
+        }
         changed
     }
 
     fn draw_backup(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Study Data Backup & Restore").strong());
         ui.small(
             "Save or restore all bookmarks, highlights, notes, Persian translations, OCR pages, and vocabulary in one file. The API key is not included.",
         );
@@ -307,6 +319,24 @@ impl SmartPdfReaderApp {
         }
     }
 
+    pub(super) fn draw_next_pages(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        let unit = if self.tabs[self.active_tab].epub.is_some() {
+            "chapters"
+        } else {
+            "pages"
+        };
+        if ui
+            .add_enabled(
+                self.translation_queue.is_none(),
+                egui::Button::new(format!("Translate next 5 {unit}")),
+            )
+            .clicked()
+        {
+            let pages = self.pages_to_translate(false);
+            self.start_translation_queue(ctx, pages);
+        }
+    }
+
     pub(super) fn draw_queue_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         if let Some(queue) = &self.translation_queue {
             ui.horizontal_wrapped(|ui| {
@@ -330,10 +360,6 @@ impl SmartPdfReaderApp {
             "pages"
         };
         ui.horizontal_wrapped(|ui| {
-            if ui.button(format!("Translate next 5 {unit}")).clicked() {
-                let pages = self.pages_to_translate(false);
-                self.start_translation_queue(ctx, pages);
-            }
             if ui.button("Translate whole book").clicked() {
                 self.ai_setup.confirm_book = !self.ai_setup.confirm_book;
             }

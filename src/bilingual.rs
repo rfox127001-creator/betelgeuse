@@ -88,7 +88,8 @@ impl SmartPdfReaderApp {
         let cached = key
             .as_ref()
             .and_then(|key| self.state.books.get(key))
-            .and_then(|book| book.translations.get(&page));
+            .and_then(|book| book.translations.get(&page))
+            .cloned();
         ui.horizontal_wrapped(|ui| {
             ui.heading("Persian");
             let unit = if chapter { "Chapter" } else { "Page" };
@@ -106,48 +107,52 @@ impl SmartPdfReaderApp {
                     }),
                 )
                 .clicked();
-            if ui
-                .add_enabled(cached.is_some(), egui::Button::new("Copy Persian"))
-                .clicked()
-            {
-                if let Some(text) = cached {
-                    ctx.copy_text(text.clone());
-                }
-            }
         });
         if translate {
             self.translate_text(ctx, false, true);
         }
-        ui.horizontal_wrapped(|ui| self.draw_listen_persian(ui, ctx));
         self.draw_queue_controls(ctx, ui);
-        ui.horizontal_wrapped(|ui| {
-            let size_label = ui.label("Text size");
-            let size_changed = ui
-                .add(
-                    egui::DragValue::new(&mut self.state.persian_font_size)
-                        .range(14.0..=26.0)
-                        .speed(0.25)
-                        .suffix(" pt")
-                        .fixed_decimals(0),
-                )
-                .labelled_by(size_label.id)
-                .changed();
-            let spacing_label = ui.label("Line spacing");
-            let spacing_changed = ui
-                .add(
-                    egui::DragValue::new(&mut self.state.persian_line_spacing)
-                        .range(1.2..=2.1)
-                        .speed(0.02)
-                        .suffix("x")
-                        .fixed_decimals(2),
-                )
-                .labelled_by(spacing_label.id)
-                .changed();
-            if size_changed || spacing_changed {
-                self.save_state();
+        if self.page_is_scanned() {
+            self.draw_ocr_controls(ctx, ui);
+        }
+        ui.collapsing("More", |ui| {
+            if let Some(text) = cached {
+                if ui.button("Copy Persian").clicked() {
+                    ctx.copy_text(text);
+                }
             }
+            self.draw_next_pages(ctx, ui);
+            if !self.page_is_scanned() {
+                self.draw_ocr_controls(ctx, ui);
+            }
+            ui.horizontal_wrapped(|ui| {
+                let size_label = ui.label("Text size");
+                let size_changed = ui
+                    .add(
+                        egui::DragValue::new(&mut self.state.persian_font_size)
+                            .range(14.0..=26.0)
+                            .speed(0.25)
+                            .suffix(" pt")
+                            .fixed_decimals(0),
+                    )
+                    .labelled_by(size_label.id)
+                    .changed();
+                let spacing_label = ui.label("Line spacing");
+                let spacing_changed = ui
+                    .add(
+                        egui::DragValue::new(&mut self.state.persian_line_spacing)
+                            .range(1.2..=2.1)
+                            .speed(0.02)
+                            .suffix("x")
+                            .fixed_decimals(2),
+                    )
+                    .labelled_by(spacing_label.id)
+                    .changed();
+                if size_changed || spacing_changed {
+                    self.save_state();
+                }
+            });
         });
-        self.draw_ocr_controls(ctx, ui);
         ui.separator();
         let cached = key
             .as_ref()
@@ -179,13 +184,14 @@ impl SmartPdfReaderApp {
                     }
                 });
         } else {
-            let pending = self.tabs[self.active_tab].translating;
+            let pending =
+                self.tabs[self.active_tab].translating || self.translation_queue.is_some();
             ui.colored_label(
                 palette.muted,
                 if pending {
                     "Waiting for Persian translation…"
                 } else {
-                    "No saved translation for this location."
+                    "This page is not translated yet. Press the translate button above."
                 },
             );
         }
