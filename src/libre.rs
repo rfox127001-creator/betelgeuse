@@ -395,7 +395,7 @@ fn start(base: &str) -> Result<(), String> {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    Err("LibreTranslate did not become ready in 90 seconds.".to_owned())
+    Err("LibreTranslate is still starting. The first time it downloads its Persian model, so try again in a few minutes.".to_owned())
 }
 
 /// Stops only the copy that this program started.

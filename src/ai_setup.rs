@@ -43,12 +43,12 @@ impl SmartPdfReaderApp {
         self.ai_setup.busy = false;
         let note = match event {
             AiSetupEvent::Models(Ok(models)) => {
-                let note = format!("Found {} model(s). Choose one below.", models.len());
+                let note = format!("Found {} model(s). Choose one from the list.", models.len());
                 self.ai_setup.models = models;
                 note
             }
             AiSetupEvent::Found(Some((url, models))) => {
-                let note = format!("Found a running AI at {url}. Choose a model below.");
+                let note = format!("Found a running AI at {url}. Choose a model from the list.");
                 let translator = &mut self.state.translator;
                 translator.backend = TranslatorBackend::OpenAiCompatible;
                 if ai_server::normalize_base(&translator.openai_base_url) != url {

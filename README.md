@@ -64,7 +64,7 @@ Extract `betelgeuse-linux-x86_64.tar.gz` and run `./install.sh` inside the folde
 
 ## Set Up Translation
 
-Open **Study → AI Setup**.
+Open **Study Panel → AI Setup**.
 
 1. **An AI on this computer:** start Ollama or LM Studio and press **Find AI on this computer**.
 2. **An AI on your home network:** type its address, such as `http://server-name:8080`, then press **Load Models**.
