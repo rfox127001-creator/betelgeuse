@@ -27,6 +27,7 @@ No Electron. No WebView. No Node.js. Just a single native Rust binary (`eframe`/
   - **50/50 Bilingual Split View** synced to your active page or chapter.
   - Works with any AI server that has the OpenAI chat API: Ollama, LM Studio, llama.cpp, vLLM and Jan on your computer or home network, or Gemini, OpenRouter, Groq, DeepSeek, Mistral, OpenAI and Claude over the internet.
   - **LibreTranslate** works offline without an AI model. Betelgeuse starts it when needed, repairs broken PDF lines, and keeps code unchanged.
+  - **Small offline AI model** (optional): choose a translation model file and Betelgeuse starts and stops it by itself. No internet, account or AI program is needed.
   - **Translate whole book** runs in the background, saves every page, and continues where it stopped. An editable glossary keeps terms the same in the whole book.
   - Instant offline EN → FA CS glossary, **One-Click Vocabulary Saver** with **Anki (`.tsv`)** & Markdown export, **Scanned PDF OCR** (`tesseract` or vision AI), and offline **Read Aloud TTS** (`piper` / `spd-say` / `espeak-ng`).
 - **Multi-Book Tabs, Bookshelf & Full Study Backup:**
@@ -44,7 +45,7 @@ No Electron. No WebView. No Node.js. Just a single native Rust binary (`eframe`/
 - **Optional:**
   - `tesseract` for local scanned-PDF OCR
   - `espeak-ng`, `speech-dispatcher` (`spd-say`), or `piper` for Read Aloud on Linux. Windows uses its built-in English voice; Persian needs `espeak-ng`
-  - LibreTranslate or an AI server for translation
+  - LibreTranslate, an AI server, or a small model file with `llama-server` for translation
 
 No dedicated GPU is required — works on integrated Intel/AMD graphics, Apple Silicon, or software OpenGL (`LIBGL_ALWAYS_SOFTWARE=1`).
 
@@ -70,6 +71,13 @@ Open **Study → AI Setup** (in a narrow window, Study is in the **Tools** menu)
 2. **An AI on your home network:** open **Address, key and model**, type the address, such as `http://server-name:8080`, then press **Load Models**.
 3. **An internet service:** choose it from the list and enter your API key. The page text is sent to that service, and the service can charge for it.
 4. **No AI:** choose LibreTranslate. Install it once with `pip install libretranslate`.
+
+5. **A small AI model without internet:** choose **Small AI model (offline, from a file)**.
+   - Choose a translation model in the GGUF format that knows English and Persian, for example Hy-MT3-1.8B. Models are not part of Betelgeuse and have their own licenses.
+   - Download [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) for your system, unpack it, and choose the file `llama-server`. If it is already in your `PATH`, Betelgeuse finds it.
+   - A 2 GB model needs about 2 GB of free memory. It closes 5 minutes after the last page.
+
+None of these is needed to read books. Technical words can be fixed in **AI Setup → Glossary**, one per line: `container = کانتینر`.
 
 Press **Test Translation** to check your choice. The API key is stored in Betelgeuse's settings file on your computer and is left out of backups.
 

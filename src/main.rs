@@ -13,6 +13,7 @@ mod glossary;
 mod highlights;
 mod libre;
 mod ocr;
+mod offline_model;
 mod pdf_engine;
 mod pdf_references;
 mod persian_bidi;
@@ -2046,6 +2047,7 @@ impl eframe::App for SmartPdfReaderApp {
             queue.cancelled.store(true, Ordering::Relaxed);
         }
         libre::stop();
+        offline_model::stop();
         self.save_state();
     }
 }

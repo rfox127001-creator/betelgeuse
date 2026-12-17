@@ -795,6 +795,23 @@ fn setup_tab_hides_the_key_and_changing_the_service_removes_it() {
 }
 
 #[test]
+fn offline_model_setup_says_what_is_missing() {
+    let mut test = ReaderTest::new("offline-setup", false);
+    let mut ui = ReaderUi::new(test.ctx.clone());
+    test.app.side_open = true;
+    test.app.side_tab = SideTab::Settings;
+    ui.frame(&mut test.app, vec![]);
+    let frame = ui.frame(&mut test.app, vec![]);
+    let choice = locate_label(&frame, "Small AI model (offline, from a file)").unwrap();
+    ui.click(&mut test.app, choice);
+    test.app.state.translator.offline_program = "/nowhere/llama-server".into();
+    let frame = ui.frame(&mut test.app, vec![]);
+    assert!(locate_label(&frame, "1. Model: none chosen").is_some());
+    assert!(locate_label(&frame, "2. llama-server: not found").is_some());
+    assert_eq!(test.app.state.translator.internet_host(), None);
+}
+
+#[test]
 fn whole_book_asks_before_it_starts() {
     let mut test = ReaderTest::new("whole-book-confirm", false);
     let mut ui = ReaderUi::new(test.ctx.clone());

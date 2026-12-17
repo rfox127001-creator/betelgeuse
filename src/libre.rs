@@ -10,7 +10,7 @@ use crate::ai_server::{agent, host, is_local, read_json, HttpError};
 use crate::glossary::Glossary;
 
 #[derive(Debug, PartialEq, Eq)]
-enum Part {
+pub(crate) enum Part {
     Blank,
     Code(String),
     Prose(String),
@@ -77,7 +77,7 @@ pub fn looks_like_code(line: &str) -> bool {
 }
 
 /// Splits a page into code lines and whole paragraphs.
-fn parts(text: &str) -> Vec<Part> {
+pub(crate) fn parts(text: &str) -> Vec<Part> {
     let mut widths: Vec<usize> = text
         .lines()
         .map(|line| line.trim().chars().count())
@@ -529,6 +529,12 @@ The container is restarted.";
             cfg.openai_base_url = url;
             cfg.openai_model = std::env::var("LIVE_MODEL").unwrap_or_default();
         }
+        // LIVE_GGUF=model.gguf, and LIVE_LLAMA=llama-server when it is not installed.
+        if let Ok(model) = std::env::var("LIVE_GGUF") {
+            cfg.backend = TranslatorBackend::OfflineModel;
+            cfg.offline_model = model;
+            cfg.offline_program = std::env::var("LIVE_LLAMA").unwrap_or_default();
+        }
         let started = Instant::now();
         let text = translate_or_explain(&cfg, &page, false);
         println!(
@@ -537,6 +543,7 @@ The container is restarted.";
             text.unwrap_or_else(|err| format!("ERROR {err}"))
         );
         stop();
+        crate::offline_model::stop();
     }
 
     #[test]

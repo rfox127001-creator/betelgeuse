@@ -1,5 +1,6 @@
 //! The "AI Setup" tab and the buttons that translate many pages.
 use eframe::egui::{self, RichText};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -7,7 +8,7 @@ use crate::ai_server::{self, PROVIDERS};
 use crate::reading_progress::short_duration;
 use crate::translation_queue::{book_pages, upcoming_pages};
 use crate::translator::{translate_or_explain, PersianTermStyle, TranslatorBackend};
-use crate::{glossary, storage, BgEvent, SmartPdfReaderApp};
+use crate::{glossary, offline_model, storage, BgEvent, SmartPdfReaderApp};
 
 const SAMPLE: &str =
     "The container has a memory leak, so Kubernetes restarts it when the liveness probe fails.";
@@ -90,9 +91,17 @@ impl SmartPdfReaderApp {
                 "LibreTranslate (fast, offline, simpler)",
             )
             .changed();
+        changed |= ui
+            .radio_value(
+                backend,
+                TranslatorBackend::OfflineModel,
+                "Small AI model (offline, from a file)",
+            )
+            .changed();
         ui.separator();
         match self.state.translator.backend {
             TranslatorBackend::OpenAiCompatible => changed |= self.draw_ai_server(ctx, ui),
+            TranslatorBackend::OfflineModel => changed |= self.draw_offline_model(ui),
             TranslatorBackend::LibreTranslate => {
                 ui.label("LibreTranslate URL:");
                 changed |= ui
@@ -241,6 +250,51 @@ impl SmartPdfReaderApp {
                     }
                 });
         }
+        changed
+    }
+
+    fn draw_offline_model(&mut self, ui: &mut egui::Ui) -> bool {
+        let translator = &mut self.state.translator;
+        let mut changed = false;
+        ui.small("Runs a translation model on this computer, without internet. It starts by itself and closes 5 minutes after the last page.");
+        ui.horizontal_wrapped(|ui| {
+            let model = Path::new(translator.offline_model.trim());
+            ui.label(if translator.offline_model.trim().is_empty() {
+                "1. Model: none chosen".to_owned()
+            } else if model.is_file() {
+                format!("1. Model: {}", offline_model::name(model))
+            } else {
+                format!("1. Model: {} (file not found)", offline_model::name(model))
+            });
+            if ui.button("Choose model…").clicked() {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("GGUF model", &["gguf"])
+                    .pick_file()
+                {
+                    translator.offline_model = file.display().to_string();
+                    changed = true;
+                }
+            }
+        });
+        let found = offline_model::find_program(&translator.offline_program).is_some();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(if found {
+                "2. llama-server: found"
+            } else {
+                "2. llama-server: not found"
+            });
+            if ui.button("Choose program…").clicked() {
+                if let Some(file) = rfd::FileDialog::new().pick_file() {
+                    translator.offline_program = file.display().to_string();
+                    changed = true;
+                }
+            }
+        });
+        if !found {
+            ui.small("It is a free program, part of llama.cpp. Download it for your system, unpack it, and choose the file llama-server.");
+            ui.hyperlink_to("Download llama.cpp", offline_model::PROGRAM_PAGE);
+        }
+        ui.small("Any translation model in the GGUF format that knows English and Persian works. Example: Hy-MT3-1.8B (Q8, about 2 GB of free memory). Check the license of the model. The glossary below keeps technical words right.");
         changed
     }
 

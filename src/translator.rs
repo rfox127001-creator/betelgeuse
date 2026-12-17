@@ -1,15 +1,18 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::path::Path;
 
 use crate::ai_server;
 use crate::epub::{BlockKind, Chapter};
 use crate::glossary::{self, Glossary};
+use crate::offline_model;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TranslatorBackend {
     #[default]
     LibreTranslate,
     OpenAiCompatible,
+    OfflineModel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -44,6 +47,10 @@ pub struct TranslatorConfig {
     pub openai_base_url: String,
     pub openai_model: String,
     pub openai_api_key: String,
+    /// A `.gguf` file. Empty until the reader chooses one.
+    pub offline_model: String,
+    /// Path of `llama-server`. Empty: use the installed one.
+    pub offline_program: String,
     pub term_style: PersianTermStyle,
     pub glossary: String,
 }
@@ -57,6 +64,12 @@ impl TranslatorConfig {
                 "" => format!("AI at {}", ai_server::host(&self.openai_base_url)),
                 model => model.to_owned(),
             },
+            TranslatorBackend::OfflineModel => {
+                match offline_model::name(Path::new(self.offline_model.trim())).as_str() {
+                    "" => "the offline model".to_owned(),
+                    name => name.to_owned(),
+                }
+            }
         }
     }
 
@@ -65,6 +78,7 @@ impl TranslatorConfig {
         let url = match self.backend {
             TranslatorBackend::LibreTranslate => &self.libretranslate_url,
             TranslatorBackend::OpenAiCompatible => &self.openai_base_url,
+            TranslatorBackend::OfflineModel => return None,
         };
         (!ai_server::is_local(url)).then(|| ai_server::host(url))
     }
@@ -78,6 +92,8 @@ impl Default for TranslatorConfig {
             openai_base_url: "http://127.0.0.1:11434/v1".to_string(),
             openai_model: String::new(),
             openai_api_key: String::new(),
+            offline_model: String::new(),
+            offline_program: String::new(),
             term_style: PersianTermStyle::PersianWithEnglish,
             glossary: glossary::DEFAULT.to_owned(),
         }
@@ -188,6 +204,21 @@ pub fn translate_or_explain(
                 );
             }
             let translated = crate::libre::translate(&cfg.libretranslate_url, text, &glossary)?;
+            Ok(polish_persian_output(&translated))
+        }
+        TranslatorBackend::OfflineModel => {
+            if explain {
+                return Err(
+                    "A small translation model can only translate. Choose an AI model in AI Setup for Explain Simply."
+                        .to_string(),
+                );
+            }
+            let translated = offline_model::translate(
+                &cfg.offline_program,
+                &cfg.offline_model,
+                text,
+                &glossary,
+            )?;
             Ok(polish_persian_output(&translated))
         }
         TranslatorBackend::OpenAiCompatible => {
@@ -402,6 +433,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.engine_label(), "qwen");
+        assert!(cfg.offline_model.is_empty() && cfg.offline_program.is_empty());
         assert_eq!(cfg.glossary, glossary::DEFAULT);
         assert_eq!(cfg.internet_host(), None);
         let cloud = TranslatorConfig {
