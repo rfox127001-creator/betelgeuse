@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::download::{fetch, Progress, MAX_FILE};
 
 const URL: &str = "https://argos-net.com/v1/translate-en_fa-1_5.argosmodel";
-const SHA256: &str = "@SHA@";
+const SHA256: &str = "9960466e7c3ea1732ef8a2260e8f25581498e9b4c3319b442ee1ea8ba0264466";
 pub const SIZE: u64 = 124_013_736;
 /// What the translator reads, and the credits of the people who made the model.
 const NEEDED: [&str; 3] = [
