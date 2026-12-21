@@ -2,10 +2,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::ai_server;
 use crate::epub::{BlockKind, Chapter};
 use crate::glossary::{self, Glossary};
+use crate::live::LivePage;
 use crate::offline_model;
 use crate::titles::{self, Usage};
 
@@ -63,6 +65,9 @@ pub struct TranslatorConfig {
     // Resolved on the worker copy only, independent of edited glossary terms.
     #[serde(skip)]
     pub math_book: bool,
+    /// Where finished paragraphs of the page appear before the whole page is ready.
+    #[serde(skip)]
+    pub live: Option<Arc<LivePage>>,
 }
 
 fn saved_glossary<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
@@ -133,6 +138,7 @@ impl Default for TranslatorConfig {
             term_style: PersianTermStyle::PersianWithEnglish,
             glossary: glossary::DEFAULT.to_owned(),
             math_book: false,
+            live: None,
         }
     }
 }
@@ -358,6 +364,9 @@ pub fn translate_cancellable(
         .map(|(s, _)| s.as_ref())
         .collect::<Vec<_>>()
         .join("\n\n");
+    if let Some(live) = &cfg.live {
+        live.set_formulas(blocks.iter().map(|(_, kept)| kept.clone()).collect());
+    }
     let output = translate_input(cfg, &input, false, cancelled)?;
     if output.trim().is_empty() {
         return Ok(output);
@@ -444,6 +453,7 @@ fn translate_input(
                 text,
                 &glossary,
                 cancelled.unwrap_or(&|| false),
+                cfg.live.as_deref(),
             )?;
             Ok(polish_persian_output(&translated))
         }
@@ -500,15 +510,29 @@ pub fn translate_chapter(
             .blocks
             .iter()
             .any(|block| block.kind == BlockKind::Preformatted);
-    // The small model takes eight paragraphs at once; a language model loses lines in long texts.
+    // The small model takes the paragraphs one by one, several at a time, so it gets the
+    // whole chapter and starts where the reader is. A language model loses lines in long texts.
     let portion = match (cfg.backend, batch) {
         (_, true) => 160,
         (TranslatorBackend::OpenAiCompatible, _) => 2_800,
+        (TranslatorBackend::OfflineModel, _) => usize::MAX,
         _ => 8_000,
     };
-    let result = translate_chapter_with(chapter, portion, &cancelled, |chunk| {
+    if let Some(live) = &cfg.live {
+        live.set_labels(
+            written_blocks(chapter)
+                .enumerate()
+                .filter(|(_, (_, block))| matches!(block.kind, BlockKind::Heading(_)))
+                .filter_map(|(place, (_, block))| Some((place, titles::label(&block.text)?.0)))
+                .collect(),
+        );
+    }
+    let result = translate_chapter_with(chapter, portion, &cancelled, |places, chunk| {
         if cancelled() {
             return Ok(String::new());
+        }
+        if let Some(live) = &cfg.live {
+            live.set_places(places);
         }
         let interrupt = (!batch).then_some(&cancelled as &(dyn Fn() -> bool + Sync));
         translate_cancellable(&cfg, chunk, false, interrupt)
@@ -520,11 +544,22 @@ pub fn translate_chapter(
     result
 }
 
+/// The blocks that have a paragraph in the saved translation, with their place in the chapter.
+pub fn written_blocks(chapter: &Chapter) -> impl Iterator<Item = (usize, &crate::epub::Block)> {
+    chapter
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| !matches!(block.kind, BlockKind::Ornament | BlockKind::Image { .. }))
+}
+
+/// `translate` gets the places of its paragraphs in the finished text, and the paragraphs.
+/// Without a limit for `portion`, code between paragraphs does not divide the work either.
 fn translate_chapter_with(
     chapter: &Chapter,
     portion: usize,
     cancelled: impl Fn() -> bool,
-    mut translate: impl FnMut(&str) -> Result<String, String>,
+    mut translate: impl FnMut(&[usize], &str) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
     let usage = Usage::read(
         chapter
@@ -551,11 +586,14 @@ fn translate_chapter_with(
     let mut labels: Vec<(usize, &str)> = Vec::new();
     let mut translated: Vec<String> = Vec::new();
     let mut open: Vec<&str> = Vec::new();
+    let mut places: Vec<usize> = Vec::new();
     let mut size = 0;
     // Paragraphs travel together: an engine can work on several at once.
-    let mut send = |open: &mut Vec<&str>, translated: &mut Vec<String>| {
-        let done = translate_blocks(open, &mut translate)?;
-        translated.extend(done);
+    let mut send = |open: &mut Vec<&str>, places: &mut Vec<usize>, out: &mut Vec<String>| {
+        let done = translate_blocks(open, places, &mut translate)?;
+        for (place, text) in places.drain(..).zip(done) {
+            out[place] = text;
+        }
         open.clear();
         Ok::<(), String>(())
     };
@@ -566,27 +604,31 @@ fn translate_chapter_with(
         match block.kind {
             BlockKind::Ornament | BlockKind::Image { .. } => continue,
             BlockKind::Preformatted => {
-                send(&mut open, &mut translated)?;
-                size = 0;
+                if portion != usize::MAX {
+                    send(&mut open, &mut places, &mut translated)?;
+                    size = 0;
+                }
                 translated.push(block.text.clone());
                 continue;
             }
             _ => {}
         }
         if !open.is_empty() && size + text.len() > portion {
-            send(&mut open, &mut translated)?;
+            send(&mut open, &mut places, &mut translated)?;
             size = 0;
         }
         if let Some(label) = label {
-            labels.push((translated.len() + open.len(), label));
+            labels.push((translated.len(), label));
         }
         size += text.len();
         open.push(text);
+        places.push(translated.len());
+        translated.push(String::new());
     }
     if cancelled() {
         return Ok(None);
     }
-    send(&mut open, &mut translated)?;
+    send(&mut open, &mut places, &mut translated)?;
     for (index, label) in labels {
         translated[index] = format!("{label} {}", translated[index]);
     }
@@ -597,10 +639,11 @@ fn translate_chapter_with(
 /// so an answer with another number of paragraphs is asked for again block by block.
 fn translate_blocks(
     blocks: &[&str],
-    translate: &mut impl FnMut(&str) -> Result<String, String>,
+    places: &[usize],
+    translate: &mut impl FnMut(&[usize], &str) -> Result<String, String>,
 ) -> Result<Vec<String>, String> {
     if blocks.len() > 1 {
-        let answer = translate(&blocks.join("\n\n"))?;
+        let answer = translate(places, &blocks.join("\n\n"))?;
         let texts: Vec<String> = answer
             .split("\n\n")
             .map(|text| text.trim().to_owned())
@@ -616,10 +659,10 @@ fn translate_blocks(
         }
     }
     let mut out = Vec::new();
-    for block in blocks {
+    for (block, place) in blocks.iter().zip(places) {
         let mut lines = Vec::new();
         for chunk in chapter_chunks(block, 2_800) {
-            let answer = translate(chunk)?;
+            let answer = translate(&[*place], chunk)?;
             if answer.trim().is_empty() {
                 return Err("The translation service returned empty text.".to_owned());
             }
@@ -723,7 +766,7 @@ mod tests {
     fn paragraphs_travel_together_and_keep_their_blocks() {
         let blocks = ["One.", "Two.", "Three."];
         let mut calls = 0;
-        let good = translate_blocks(&blocks, &mut |text| {
+        let good = translate_blocks(&blocks, &[0, 1, 2], &mut |_, text| {
             calls += 1;
             Ok(text.replace('.', "!"))
         });
@@ -733,7 +776,7 @@ mod tests {
         );
         // An answer that joins two paragraphs must not move the others.
         let mut calls = 0;
-        let repaired = translate_blocks(&blocks, &mut |text| {
+        let repaired = translate_blocks(&blocks, &[0, 1, 2], &mut |_, text| {
             calls += 1;
             Ok(if calls == 1 { "One Two\n\nThree" } else { text }.to_owned())
         });
@@ -814,7 +857,7 @@ mod tests {
             &chapter,
             2_800,
             || false,
-            |chunk| {
+            |_, chunk| {
                 calls.push(chunk.to_owned());
                 Ok(if chunk == "Before" {
                     "پیش از کد"
@@ -828,12 +871,25 @@ mod tests {
         assert_eq!(calls, ["Before", "After"]);
         assert_eq!(output, Some(format!("پیش از کد\n\n{code}\n\nپس از کد")));
 
+        // Without a limit both paragraphs travel together, around the code.
+        let output = translate_chapter_with(
+            &chapter,
+            usize::MAX,
+            || false,
+            |places, chunk| {
+                assert_eq!((places, chunk), (&[0, 2][..], "Before\n\nAfter"));
+                Ok("پیش از کد\n\nپس از کد".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(output, Some(format!("پیش از کد\n\n{code}\n\nپس از کد")));
+
         let cancelled = Cell::new(false);
         let output = translate_chapter_with(
             &chapter,
             2_800,
             || cancelled.get(),
-            |chunk| {
+            |_, chunk| {
                 assert_eq!(chunk, "Before");
                 cancelled.set(true);
                 Ok("پیش از کد".into())
@@ -847,7 +903,7 @@ mod tests {
             .blocks
             .retain(|block| block.kind == BlockKind::Ornament);
         assert_eq!(
-            translate_chapter_with(&ornament_only, 2_800, || false, |_| unreachable!()).unwrap(),
+            translate_chapter_with(&ornament_only, 2_800, || false, |_, _| unreachable!()).unwrap(),
             None
         );
     }
@@ -872,7 +928,7 @@ mod tests {
             word_count: 0,
             words_before: 0,
         };
-        let output = translate_chapter_with(&chapter, 2_800, || false, |text| Ok(text.into()));
+        let output = translate_chapter_with(&chapter, 2_800, || false, |_, text| Ok(text.into()));
         assert_eq!(
             output.unwrap().unwrap(),
             "Our systems like nice things.\n\nNice Things\n\nفصل 4. Systems have nice things\n\nGraydon Hoare"

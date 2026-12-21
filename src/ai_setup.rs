@@ -19,6 +19,8 @@ const SAMPLE: &str =
 /// What the setup tab shows but never saves.
 #[derive(Default)]
 pub struct AiSetup {
+    /// Translation models found on this computer; `None` until AI Setup needs them.
+    found_models: Option<Vec<std::path::PathBuf>>,
     pub models: Vec<String>,
     pub note: String,
     pub busy: bool,
@@ -334,6 +336,11 @@ impl SmartPdfReaderApp {
     }
 
     fn draw_offline_model(&mut self, ui: &mut egui::Ui) -> bool {
+        // Looked up when this part opens, and again only when the reader asks.
+        let found_models = self
+            .ai_setup
+            .found_models
+            .get_or_insert_with(offline_model::find_models);
         let translator = &mut self.state.translator;
         let mut changed = false;
         ui.small("Runs a translation model on this computer, without internet. It starts by itself and closes 5 minutes after the last page.");
@@ -356,6 +363,30 @@ impl SmartPdfReaderApp {
                 }
             }
         });
+        if found_models.is_empty() {
+            if ui.small_button("Look for models again").clicked() {
+                *found_models = offline_model::find_models();
+            }
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Found on this computer:");
+                for file in found_models.iter() {
+                    let path = file.display().to_string();
+                    let selected = translator.offline_model == path;
+                    let size = std::fs::metadata(file).map_or(0, |file| file.len());
+                    let label = format!(
+                        "{} ({:.1} GB)",
+                        offline_model::name(file),
+                        size as f64 / 1e9
+                    );
+                    if ui.selectable_label(selected, label).clicked() && !selected {
+                        translator.offline_model = path;
+                        changed = true;
+                    }
+                }
+            });
+            ui.small("A larger file translates more exactly. A smaller one is faster and fits on more graphics cards.");
+        }
         let found = offline_model::find_program(&translator.offline_program).is_some();
         ui.horizontal_wrapped(|ui| {
             ui.label(if found {

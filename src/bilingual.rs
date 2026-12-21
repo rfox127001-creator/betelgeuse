@@ -483,6 +483,11 @@ impl SmartPdfReaderApp {
             .as_ref()
             .and_then(|key| self.state.books.get(key))
             .and_then(|book| book.translations.get(&page));
+        let ready = key
+            .as_ref()
+            .and_then(|key| self.live.page(key, page))
+            .map(|live| live.paragraphs())
+            .unwrap_or_default();
         if let Some(text) = cached.or_else(|| {
             pdf.as_ref()
                 .and(tab.pdf_figures.as_ref())
@@ -499,6 +504,7 @@ impl SmartPdfReaderApp {
                     let max_chars = (width / (size * 0.63)).floor() as usize;
                     let parts: Vec<_> = text.split("\n\n").collect();
                     let aligned = parts.len() == tab.page_text.split("\n\n").count();
+                    let mut reading = None;
                     for i in 0..=parts.len() {
                         if let (Some((id, aspect)), Some(figures)) = (&pdf, &tab.pdf_figures) {
                             for (index, uv) in &figures.strips {
@@ -519,6 +525,12 @@ impl SmartPdfReaderApp {
                         if i > 0 {
                             ui.add_space(size * 0.55);
                         }
+                        if reading.is_none() && ui.cursor().top() >= ui.clip_rect().top() {
+                            reading = Some(i.saturating_sub(1));
+                        }
+                        // With other paragraph counts a new paragraph has no certain place.
+                        let new = ready.get(&i).filter(|_| aligned);
+                        let part = new.map_or(*part, String::as_str);
                         for (rtl, line) in persian_bidi::format_persian_for_egui(part, max_chars) {
                             let alignment = if rtl {
                                 egui::Align::Max
@@ -526,7 +538,7 @@ impl SmartPdfReaderApp {
                                 egui::Align::Min
                             };
                             ui.with_layout(egui::Layout::top_down(alignment), |ui| {
-                                let color = if cached.is_some() {
+                                let color = if cached.is_some() || new.is_some() {
                                     palette.text
                                 } else {
                                     palette.muted
@@ -546,6 +558,8 @@ impl SmartPdfReaderApp {
                             });
                         }
                     }
+                    let last = parts.len().saturating_sub(1);
+                    self.live.set_reading(page, reading.unwrap_or(last));
                 });
         } else {
             let pending =

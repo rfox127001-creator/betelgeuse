@@ -20,6 +20,8 @@ pub struct EpubView {
     layout: Option<ChapterLayout>,
     paired: Option<ChapterLayout>,
     saved: Option<String>,
+    /// How many paragraphs of a running translation are in the layout.
+    live: usize,
     offset: f32,
     pub(super) textures: Textures,
     pub pending_fraction: Option<f32>,
@@ -156,13 +158,25 @@ impl SmartPdfReaderApp {
             ..key
         });
         let saved = second.and_then(|_| self.state.books.get(&book_key)?.translations.get(&page));
+        let live = second.and_then(|_| self.live.page(&book_key, page));
+        let live_count = live.as_ref().map_or(0, |live| live.count());
         let tab = &mut self.tabs[self.active_tab];
         let view = &mut tab.epub_view;
         if view.layout.as_ref().map(|l| l.key) != Some(key)
             || view.paired.as_ref().map(|l| l.key) != second
             || view.saved.as_ref() != saved
+            || view.live != live_count
         {
-            let mapped = saved.and_then(|text| chapter.translations(text));
+            let ready = live.map(|live| live.paragraphs()).unwrap_or_default();
+            let mut mapped = saved.and_then(|text| chapter.translations(text));
+            if !ready.is_empty() {
+                let mapped = mapped.get_or_insert_with(|| vec![None; chapter.blocks.len()]);
+                for (place, (block, _)) in crate::translator::written_blocks(chapter).enumerate() {
+                    if let Some(text) = ready.get(&place) {
+                        mapped[block] = Some(text);
+                    }
+                }
+            }
             let (layout, paired, words) = if second.is_some() {
                 layout_columns(ctx, chapter, key, second, mapped.as_deref())
             } else {
@@ -188,6 +202,7 @@ impl SmartPdfReaderApp {
             view.layout = Some(layout);
             view.paired = paired;
             view.saved = saved.cloned();
+            view.live = ready.len();
             tab.selection_popup = None;
         }
         self.tabs[self.active_tab].pending_scroll_to_page = None;
@@ -333,6 +348,14 @@ impl SmartPdfReaderApp {
             self.handle_selection_overlay(ctx, ui, page, rect, CropBounds::default(), palette);
         });
         self.tabs[self.active_tab].epub_view.offset = output.state.offset.y;
+        let block = layout
+            .starts
+            .partition_point(|y| *y <= output.state.offset.y)
+            .saturating_sub(1);
+        let paragraph = crate::translator::written_blocks(chapter)
+            .take_while(|(index, _)| *index < block)
+            .count();
+        self.live.set_reading(page, paragraph);
         self.tabs[self.active_tab].epub_view.layout = Some(layout);
         let max_scroll = (output.content_size.y - output.inner_rect.height()).max(0.0);
         let fraction = if max_scroll < 0.5 {

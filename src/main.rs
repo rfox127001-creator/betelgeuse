@@ -15,6 +15,7 @@ mod glossary;
 mod highlights;
 mod inspect;
 mod libre;
+mod live;
 mod model_files;
 mod ocr;
 mod offline_model;
@@ -293,6 +294,7 @@ struct SmartPdfReaderApp {
     translation_queue: Option<TranslationQueue>,
     prepare_pages: Vec<usize>,
     preparing: Option<Arc<AtomicBool>>,
+    live: live::Live,
     preparation_thread: Option<std::thread::ThreadId>,
     ai_setup: ai_setup::AiSetup,
     status_msg: String,
@@ -410,6 +412,7 @@ impl SmartPdfReaderApp {
             translation_queue: None,
             prepare_pages: Vec::new(),
             preparing: None,
+            live: live::Live::default(),
             preparation_thread: None,
             ai_setup: ai_setup::AiSetup::default(),
             status_msg: String::new(),
@@ -1098,6 +1101,9 @@ impl SmartPdfReaderApp {
             return;
         }
         cfg.backend = backend;
+        if backend == TranslatorBackend::OfflineModel {
+            cfg.live = Some(self.live.begin(&path.to_string_lossy(), page, ctx));
+        }
         let previous = book.translations.get(&page).cloned();
         let pdf_text = book
             .ocr_pages
@@ -1139,6 +1145,9 @@ impl SmartPdfReaderApp {
         result: Result<Option<String>, String>,
     ) {
         self.preparation_thread = None;
+        if self.translation_queue.is_none() {
+            self.live.end(Some(page));
+        }
         // Keep the worker slot until even a cancelled job has finished.
         let Some(cancelled) = self.preparing.take() else {
             return;
@@ -1244,7 +1253,11 @@ impl SmartPdfReaderApp {
         } else {
             "Translating to Persian…".to_string()
         };
-        let cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
+        let mut cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
+        if target.cache_page && cfg.backend == TranslatorBackend::OfflineModel {
+            let book = target.path.to_string_lossy();
+            cfg.live = Some(self.live.begin(&book, target.page, ctx));
+        }
         let tx = self.bg_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1308,14 +1321,18 @@ impl SmartPdfReaderApp {
             pending_saves: 0,
             finished: None,
         });
-        let cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
+        let mut cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
         let tx = self.bg_tx.clone();
+        let live = self.live.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             translation_queue::run(
                 pages,
                 &cancelled,
                 |page| {
+                    if cfg.backend == TranslatorBackend::OfflineModel {
+                        cfg.live = Some(live.begin(&path.to_string_lossy(), page, &ctx));
+                    }
                     translate_page(
                         &cfg,
                         &path,
@@ -1347,6 +1364,7 @@ impl SmartPdfReaderApp {
         };
         match update {
             QueueUpdate::Page(page, result) => {
+                self.live.end(Some(page));
                 queue.done += 1;
                 if let Some(output) = result {
                     let book = self.state.books.entry(queue.key.clone()).or_default();
@@ -1372,7 +1390,10 @@ impl SmartPdfReaderApp {
                 }
             }
             QueueUpdate::Failed(_) => queue.done += 1,
-            QueueUpdate::Finished { cancelled, error } => queue.finished = Some((cancelled, error)),
+            QueueUpdate::Finished { cancelled, error } => {
+                self.live.end(None);
+                queue.finished = Some((cancelled, error));
+            }
         }
     }
 
@@ -1687,6 +1708,9 @@ impl SmartPdfReaderApp {
 
     fn apply_translation(&mut self, target: TranslationTarget, result: Result<String, String>) {
         let index = self.book_index(target.document_id);
+        if target.cache_page {
+            self.live.end(Some(target.page));
+        }
         if let Some(index) = index {
             self.tabs[index].translating = false;
         }

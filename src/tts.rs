@@ -8,14 +8,14 @@ use crate::piper::Playlist;
 pub const INSTALL_HINT: &str = "Install espeak-ng or speech-dispatcher for Read Aloud";
 
 #[cfg(unix)]
-fn executable(path: &Path) -> bool {
+pub fn executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     path.metadata()
         .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
 #[cfg(not(unix))]
-fn executable(path: &Path) -> bool {
+pub fn executable(path: &Path) -> bool {
     path.is_file()
 }
 

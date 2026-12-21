@@ -2,6 +2,7 @@
 //! Everything here is optional: the reader chooses a model file, and `llama-server`
 //! from llama.cpp runs it only while pages are translated.
 use serde_json::json;
+use std::collections::HashMap;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use crate::ai_server;
 use crate::glossary::Glossary;
 use crate::libre::{parts, Part};
+use crate::live::LivePage;
 
 pub const PROGRAM_PAGE: &str = "https://github.com/ggml-org/llama.cpp/releases";
 /// The model needs one to two gigabytes of memory, so it does not stay after the work.
@@ -24,6 +26,7 @@ const CONTEXT: usize = 2048;
 /// Whole paragraphs translate better than parts: the model sees what `it` stands for.
 const MAX_CHARS: usize = 1_200;
 const TERM_BYTES: usize = 900;
+const KEPT_ANSWERS: usize = 2_000;
 
 fn slots(cpus: usize) -> usize {
     match cpus {
@@ -146,10 +149,94 @@ fn running() -> MutexGuard<'static, Option<Running>> {
     RUNNING.lock().unwrap_or_else(|err| err.into_inner())
 }
 
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Folders where people and other AI programs keep models and llama.cpp.
+const MODEL_FOLDERS: &[&str] = &[
+    "models",
+    "Models",
+    "Downloads",
+    ".cache/huggingface/hub",
+    ".lmstudio/models",
+    ".cache/lm-studio/models",
+    ".unsloth",
+];
+const PROGRAM_FOLDERS: &[&str] = &[
+    ".unsloth/llama.cpp",
+    "llama.cpp",
+    "llama.cpp/build/bin",
+    "Downloads",
+    "Applications",
+];
+
+/// Collects files below a folder, without following links to folders.
+fn files(folder: &Path, depth: usize, wanted: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten().take(5_000) {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            if depth > 0 {
+                files(&path, depth - 1, wanted, out);
+            }
+        } else if wanted(&entry.file_name().to_string_lossy()) && path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Translation models on this computer, the most exact one first. Files above four
+/// gigabytes are left out, because they are too slow for an ordinary computer.
+pub fn find_models() -> Vec<PathBuf> {
+    home().map_or_else(Vec::new, |home| find_models_in(&home))
+}
+
+fn find_models_in(home: &Path) -> Vec<PathBuf> {
+    let wanted = |name: &str| {
+        let name = name.to_lowercase();
+        name.starts_with("hy-mt") && name.ends_with(".gguf")
+    };
+    let mut found = Vec::new();
+    for folder in MODEL_FOLDERS {
+        files(&home.join(folder), 4, &wanted, &mut found);
+    }
+    let mut found: Vec<(u64, PathBuf)> = found
+        .into_iter()
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.len(), path)))
+        .filter(|(size, _)| *size <= 4 << 30)
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut found: Vec<PathBuf> = found.into_iter().map(|(_, path)| path).collect();
+    // `models` and `Models` are one folder on Windows and macOS.
+    found.dedup_by_key(|path| path.to_string_lossy().to_lowercase());
+    found
+}
+
+fn find_program_in(home: &Path) -> Option<PathBuf> {
+    let program = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
+    let mut found = Vec::new();
+    for folder in PROGRAM_FOLDERS {
+        files(&home.join(folder), 2, &|name| name == program, &mut found);
+    }
+    found.into_iter().find(|path| crate::tts::executable(path))
+}
+
 /// The chosen program, or the installed one when none was chosen.
 pub fn find_program(chosen: &str) -> Option<PathBuf> {
     match chosen.trim() {
-        "" => crate::tts::find_tool("llama-server"),
+        "" => crate::tts::find_tool("llama-server").or_else(|| {
+            // Asked for every drawn frame of AI Setup, so the folders are read only once.
+            static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
+            FOUND
+                .get_or_init(|| home().and_then(|home| find_program_in(&home)))
+                .clone()
+                .filter(|path| path.is_file())
+        }),
         path => Some(PathBuf::from(path)).filter(|path| path.is_file()),
     }
 }
@@ -185,24 +272,48 @@ pub fn translate(
     text: &str,
     glossary: &Glossary,
     cancelled: &(dyn Fn() -> bool + Sync),
+    live: Option<&LivePage>,
 ) -> Result<String, String> {
     let (program, model) = check(program, model)?;
     // Code-only pages never open the model. All workers share one idle lease.
     let server = OnceLock::new();
     let owner = std::thread::current().id();
     // The server queues what does not fit, so the graphics card may have fewer places.
-    translate_with(text, glossary, slots(cpus()).max(4), cancelled, |prompt| {
+    let workers = slots(cpus()).max(4);
+    translate_parts(text, glossary, workers, cancelled, live, |prompt| {
+        let key = (model.clone(), prompt);
+        if let Some(answer) = answers().get(&key) {
+            return Ok(answer.clone());
+        }
         let server = server
             .get_or_init(|| InUse::start(&program, &model, graphics, owner, cancelled))
             .as_ref()
             .map_err(Clone::clone)?;
-        ai_server::chat(
+        let answer = ai_server::chat(
             &server.0,
             "",
             "offline",
-            json!([{ "role": "user", "content": prompt }]),
-        )
+            json!([{ "role": "user", "content": key.1 }]),
+        )?;
+        let mut answers = answers();
+        if answers.len() >= KEPT_ANSWERS {
+            answers.clear();
+        }
+        answers.insert(key, answer.clone());
+        Ok(answer)
     })
+}
+
+type Answers = HashMap<(PathBuf, String), String>;
+
+/// Turning a page stops its translation. The paragraphs that were ready are kept,
+/// so coming back continues the work. This is at most a few megabytes.
+fn answers() -> MutexGuard<'static, Answers> {
+    static ANSWERS: OnceLock<Mutex<Answers>> = OnceLock::new();
+    ANSWERS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
 }
 
 /// Small translation models follow one short request better than many rules.
@@ -271,24 +382,36 @@ fn pieces(prose: &str) -> Vec<String> {
     out
 }
 
-fn translate_with(
+fn translate_parts(
     text: &str,
     glossary: &Glossary,
     workers: usize,
     cancelled: &(dyn Fn() -> bool + Sync),
+    live: Option<&LivePage>,
     ask: impl Fn(String) -> Result<String, String> + Sync,
 ) -> Result<String, String> {
     let mut out = Vec::new();
     let mut jobs = Vec::new();
+    // Where each paragraph starts in `out`, and how many of its pieces are missing.
+    let mut paragraphs = vec![(0, 0)];
     for part in parts(text) {
         match part {
-            Part::Blank => {}
+            Part::Blank => {
+                out.push("\n".to_owned());
+                if paragraphs.last().is_some_and(|open| open.0 + 1 < out.len()) {
+                    paragraphs.push((out.len(), 0));
+                } else if let Some(open) = paragraphs.last_mut() {
+                    open.0 = out.len();
+                }
+                continue;
+            }
             Part::Prose(prose) if prose.chars().any(char::is_alphabetic) => {
                 for (index, piece) in pieces(&prose).into_iter().enumerate() {
                     if index > 0 {
                         out.push(" ".to_owned());
                     }
-                    jobs.push((out.len(), piece));
+                    jobs.push((out.len(), paragraphs.len() - 1, piece));
+                    paragraphs.last_mut().unwrap().1 += 1;
                     out.push(String::new());
                 }
             }
@@ -299,22 +422,32 @@ fn translate_with(
 
     // Take work in order, but only lock the queue to claim a piece or save its answer.
     let count = workers.min(jobs.len());
-    let queue = Mutex::new((jobs.into_iter(), &mut out, None));
+    let queue = Mutex::new((jobs, &mut out, None, paragraphs));
     std::thread::scope(|scope| {
         for _ in 0..count {
             scope.spawn(|| loop {
-                let (index, piece) = {
+                let (index, paragraph, piece) = {
                     let mut state = queue.lock().unwrap();
                     if cancelled() || state.2.is_some() { return; }
-                    let Some(job) = state.0.next() else { return };
-                    job
+                    if state.0.is_empty() { return; }
+                    let next = live.map_or(0, |live| live.next(state.0.iter().map(|job| job.1)));
+                    state.0.remove(next)
                 };
                 let result = translate_piece(&piece, &glossary.lines_for(&piece), cancelled, &ask);
                 let mut state = queue.lock().unwrap();
                 let error = match result {
                     Ok(answer) if answer.chars().count() <= piece.chars().count() * 4 + 200 => {
                         // One paragraph stays one line, so blank lines keep separating paragraphs.
-                        state.1[index] = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+                        let line = answer.split_whitespace().collect::<Vec<_>>().join(" ");
+                        // The original says more than an empty place, and keeps the others in order.
+                        state.1[index] = if line.is_empty() { piece } else { line };
+                        let state = &mut *state;
+                        state.3[paragraph].1 -= 1;
+                        if let (Some(live), (start, 0)) = (live, state.3[paragraph]) {
+                            let end = state.3.get(paragraph + 1).map_or(state.1.len(), |next| next.0);
+                            let text = state.1[start..end].concat();
+                            live.ready(paragraph, &crate::translator::polish_persian_output(&text));
+                        }
                         continue;
                     }
                     Ok(_) => "This model repeats itself instead of translating. Choose a translation model.".into(),
@@ -578,7 +711,16 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = program.to_str().unwrap();
-        assert!(translate(path, path, true, "Hello.", &Glossary::default(), &|| false).is_err());
+        assert!(translate(
+            path,
+            path,
+            true,
+            "Hello.",
+            &Glossary::default(),
+            &|| false,
+            None
+        )
+        .is_err());
         CARD_FAILED.store(false, Ordering::Relaxed);
         let log = std::fs::read_to_string(log).unwrap();
         let used: Vec<_> = log
@@ -599,13 +741,83 @@ mod tests {
     fn missing_pieces_are_explained_and_nothing_starts() {
         let glossary = Glossary::default();
         let ask = |program: &str, model: &str| {
-            translate(program, model, true, "Some text.", &glossary, &|| false).unwrap_err()
+            translate(
+                program,
+                model,
+                true,
+                "Some text.",
+                &glossary,
+                &|| false,
+                None,
+            )
+            .unwrap_err()
         };
         assert!(ask("", "").contains("Choose a model file"));
         assert!(ask("", "/nowhere/small.gguf").contains("small is not there"));
         let model = tempfile::NamedTempFile::new().unwrap();
         let path = model.path().to_str().unwrap();
         assert!(ask("/nowhere/llama-server", path).contains("llama-server was not found"));
+    }
+
+    fn translate_with(
+        text: &str,
+        glossary: &Glossary,
+        workers: usize,
+        cancelled: &(dyn Fn() -> bool + Sync),
+        ask: impl Fn(String) -> Result<String, String> + Sync,
+    ) -> Result<String, String> {
+        translate_parts(text, glossary, workers, cancelled, None, ask)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn models_and_the_program_are_found_where_people_keep_them() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let write = |path: &str, size: usize| {
+            let path = home.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, vec![0; size]).unwrap();
+            path
+        };
+        let small = write("Downloads/Hy-MT3-1.8B-Q4_0.gguf", 1);
+        let exact = write(
+            ".cache/huggingface/hub/models--x/snapshots/1/Hy-MT3-1.8B-Q8_0.gguf",
+            2,
+        );
+        write("models/chat-7B.gguf", 3);
+        write("Downloads/Hy-MT3-1.8B-Q8_0.gguf.part", 3);
+        assert_eq!(find_models_in(home.path()), [exact, small]);
+
+        write("Downloads/llama-server", 1);
+        assert_eq!(find_program_in(home.path()), None);
+        let program = write("Downloads/llama-b9/bin/llama-server", 1);
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(find_program_in(home.path()), Some(program));
+    }
+
+    #[test]
+    fn paragraphs_are_shown_when_ready_and_the_open_one_is_first() {
+        let shown = crate::live::Live::default();
+        let live = shown.begin("book", 1, &Default::default());
+        shown.set_reading(1, 2);
+        let asked = Mutex::new(Vec::new());
+        let text = "First.\n\n\n$ ls -la /tmp\n\nThird.\n\nFourth.";
+        let glossary = Glossary::default();
+        let output = translate_parts(text, &glossary, 1, &|| false, Some(&live), |request| {
+            let mut asked = asked.lock().unwrap();
+            assert_eq!(live.count(), asked.len());
+            asked.push(request.rsplit("\n\n").next().unwrap().to_owned());
+            Ok(["سوم", "چهارم", "اول"][asked.len() - 1].into())
+        })
+        .unwrap();
+        assert_eq!(asked.into_inner().unwrap(), ["Third.", "Fourth.", "First."]);
+        let expected = [(0, "اول"), (2, "سوم"), (3, "چهارم")];
+        assert_eq!(
+            live.paragraphs(),
+            expected.map(|(i, t)| (i, t.to_owned())).into()
+        );
+        assert!(output.ends_with("سوم\n\nچهارم"));
     }
 
     #[test]
@@ -747,6 +959,7 @@ mod tests {
                 "Hello.",
                 &Glossary::default(),
                 &|| false,
+                None,
             )
         });
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -774,6 +987,7 @@ mod tests {
             "Some text.",
             &Glossary::default(),
             &|| false,
+            None,
         )
         .unwrap_err();
         assert!(error.contains("could not open this model"), "{error}");
