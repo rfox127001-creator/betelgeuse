@@ -11,8 +11,15 @@ if [ -f "$reader_dir/betelgeuse" ]; then
     # Release archive: the program is already built.
     built="$reader_dir/betelgeuse"
 else
+    # The built-in translator needs CMake and a C++ compiler; without them the reader still builds.
+    features=()
+    if command -v cmake >/dev/null 2>&1 && command -v c++ >/dev/null 2>&1; then
+        features=(--features built-in-translator)
+    else
+        echo 'Building without the built-in translator. To include it, install cmake and a C++ compiler (gcc-c++ or g++), then run this again.'
+    fi
     # Set the target location explicitly so Cargo configuration cannot put the binary elsewhere.
-    cargo build --release --locked --manifest-path "$reader_dir/Cargo.toml" --target-dir "$reader_dir/target"
+    cargo build --release --locked --manifest-path "$reader_dir/Cargo.toml" --target-dir "$reader_dir/target" ${features[@]+"${features[@]}"}
     built="$reader_dir/target/release/betelgeuse"
 fi
 install -Dm755 "$built" "$bin_dir/betelgeuse"

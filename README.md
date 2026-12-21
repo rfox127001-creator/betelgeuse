@@ -128,7 +128,11 @@ cargo test
 # Build optimized release binary
 cargo build --release
 
+# The same with the built-in translator (needs CMake and a C++ compiler)
+cargo build --release --features built-in-translator
+
 # Linux only: install ~/.local/bin/betelgeuse and desktop launcher ("Open With -> Betelgeuse")
+# It includes the built-in translator when CMake and a C++ compiler are installed.
 ./install.sh
 ```
 
