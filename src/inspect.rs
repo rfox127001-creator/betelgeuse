@@ -89,6 +89,34 @@ fn script(c: char) -> u8 {
     }
 }
 
+fn latin_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_ascii_alphabetic())
+        .filter(|word| !word.is_empty())
+}
+
+pub(crate) fn invented<'a>(source: &str, answer: &'a str, terms: &[String]) -> Option<&'a str> {
+    latin_words(answer).find(|&word| {
+        // An English plural acronym can take a Persian suffix instead.
+        let contains = |text: &str| {
+            latin_words(text).any(|w| {
+                w.eq_ignore_ascii_case(word)
+                    || (word.len() >= 2
+                        && w.strip_suffix('s').is_some_and(|base| {
+                            base.bytes().all(|c| c.is_ascii_uppercase())
+                                && base.eq_ignore_ascii_case(word)
+                        }))
+            })
+        };
+        !contains(source)
+            && !terms.iter().any(|term| {
+                contains(
+                    term.split_once(" = ")
+                        .map_or(term.as_str(), |(_, result)| result),
+                )
+            })
+    })
+}
+
 pub fn problems(source: &str, answer: &str, terms: &[String]) -> Problems {
     let mut serious = usize::from(broken(source, answer));
     let scripts = |text: &str| text.chars().fold(0, |bits, c| bits | script(c));
@@ -115,6 +143,9 @@ pub fn problems(source: &str, answer: &str, terms: &[String]) -> Problems {
         }) {
             serious += 1;
         }
+    }
+    if serious == 0 {
+        serious = usize::from(invented(source, answer, terms).is_some());
     }
     if terms.is_empty() {
         return Problems {
@@ -189,6 +220,20 @@ mod tests {
             assert!(problems("Word", mark, &[]).retry());
             assert!(!problems(mark, mark, &[]).retry());
         }
+    }
+
+    #[test]
+    fn latin_words_are_whole_and_case_insensitive() {
+        let terms = ["shell = پوسته (CLI)".into()];
+        assert!(!problems(
+            "Use Rust and foo_bar.",
+            "از RUST و foo_bar و CLI استفاده کنید.",
+            &terms
+        )
+        .retry());
+        assert!(!problems("APIs", "APIها", &[]).retry());
+        assert!(problems("Use Rust.", "rusted", &terms).retry());
+        assert!(problems("Use Rust.", "shell", &terms).retry());
     }
 
     #[test]

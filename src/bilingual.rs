@@ -20,6 +20,7 @@ fn split_rects(area: Rect, fraction: f32) -> (Rect, Rect, Rect) {
 
 pub(super) struct PdfFigures {
     texture: egui::TextureId,
+    reflowed: String,
     pub(super) strips: Vec<(usize, Rect)>,
 }
 
@@ -322,6 +323,7 @@ impl SmartPdfReaderApp {
                         let strips = pdf_strips(raw, tab.word_cache.get(&page)?, &tab.page_text);
                         tab.pdf_figures = Some(PdfFigures {
                             texture: id,
+                            reflowed: crate::libre::reflow(&tab.page_text),
                             strips,
                         });
                     }
@@ -337,7 +339,11 @@ impl SmartPdfReaderApp {
             .as_ref()
             .and_then(|key| self.state.books.get(key))
             .and_then(|book| book.translations.get(&page));
-        if let Some(text) = cached.or_else(|| pdf.as_ref().map(|_| &tab.page_text)) {
+        if let Some(text) = cached.or_else(|| {
+            pdf.as_ref()
+                .and(tab.pdf_figures.as_ref())
+                .map(|f| &f.reflowed)
+        }) {
             let size = self.state.persian_font_size.clamp(14.0, 26.0);
             let spacing = self.state.persian_line_spacing.clamp(1.2, 2.1);
             egui::ScrollArea::vertical()
@@ -392,6 +398,8 @@ impl SmartPdfReaderApp {
                 palette.muted,
                 if pending {
                     "Waiting for Persian translation…"
+                } else if self.page_is_scanned() && tab.page_text.trim().is_empty() {
+                    "This page has no selectable text, so run OCR before translating it."
                 } else {
                     "This page is not translated yet. Press the translate button above."
                 },

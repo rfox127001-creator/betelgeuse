@@ -5,6 +5,7 @@ use serde_json::json;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -44,6 +45,8 @@ struct Running {
     model: PathBuf,
     base: String,
     users: usize,
+    owner: Option<std::thread::ThreadId>,
+    stopping: bool,
     last_used: Instant,
 }
 
@@ -54,6 +57,8 @@ impl Drop for Running {
     }
 }
 
+static REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
+static CLOSED: AtomicBool = AtomicBool::new(false);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 
 /// Never held while waiting, so closing the program is never blocked.
@@ -78,13 +83,12 @@ pub fn check(program: &str, model: &str) -> Result<(PathBuf, PathBuf), String> {
     let model = PathBuf::from(model);
     if !model.is_file() {
         return Err(format!(
-            "The model file {} is not there any more. Choose it again in AI Setup.",
+            "The model file {} is not there any more, so choose it again in AI Setup.",
             name(&model)
         ));
     }
-    let program = find_program(program).ok_or(
-        "The program llama-server was not found. Get llama.cpp and choose llama-server in AI Setup.",
-    )?;
+    let program = find_program(program)
+        .ok_or("The program llama-server was not found, so choose its location in AI Setup.")?;
     Ok((program, model))
 }
 
@@ -104,9 +108,10 @@ pub fn translate(
     let (program, model) = check(program, model)?;
     // Code-only pages never open the model. All workers share one idle lease.
     let server = OnceLock::new();
+    let owner = std::thread::current().id();
     translate_with(text, glossary, slots(cpus()), cancelled, |prompt| {
         let server = server
-            .get_or_init(|| InUse::start(&program, &model))
+            .get_or_init(|| InUse::start(&program, &model, owner, cancelled))
             .as_ref()
             .map_err(Clone::clone)?;
         ai_server::chat(
@@ -251,11 +256,20 @@ fn translate_with(
 struct InUse(String);
 
 impl InUse {
-    fn start(program: &Path, model: &Path) -> Result<Self, String> {
+    fn start(
+        program: &Path,
+        model: &Path,
+        owner: std::thread::ThreadId,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
         let base = {
             let mut slot = running();
+            if CLOSED.load(Ordering::Relaxed) || cancelled() {
+                return Err("The offline model was closed.".into());
+            }
             let usable = slot.as_mut().is_some_and(|server| {
-                server.program == program
+                !server.stopping
+                    && server.program == program
                     && server.model == model
                     && matches!(server.child.try_wait(), Ok(None))
             });
@@ -263,9 +277,13 @@ impl InUse {
                 // Closes the server of another model first, so that both never fill the memory.
                 *slot = None;
                 *slot = Some(spawn(program, model)?);
-                std::thread::spawn(close_when_idle);
+                if !REAPER_RUNNING.swap(true, Ordering::Relaxed) {
+                    std::thread::spawn(close_when_idle);
+                }
             }
             let server = slot.as_mut().unwrap();
+            // A shared server must never be killed on behalf of just one page.
+            server.owner = (server.users == 0).then_some(owner);
             server.users += 1;
             server.base.clone()
         };
@@ -278,31 +296,40 @@ impl InUse {
         let deadline = Instant::now() + START_LIMIT;
         let check = ai_server::agent(2, 5);
         while Instant::now() < deadline {
-            if check.get(&format!("{}/health", self.0)).call().is_ok() {
-                return Ok(());
-            }
+            let ready = check.get(&format!("{}/health", self.0)).call().is_ok();
             let mut slot = running();
             match slot.as_mut().filter(|server| server.base == self.0) {
                 None => return Err("The offline model was closed.".into()),
                 Some(server) => {
                     if let Ok(Some(_)) = server.child.try_wait() {
                         *slot = None;
-                        return Err("llama-server could not open this model. The file may be incomplete, there may be too little free memory, or the model needs a newer llama.cpp.".into());
+                        return Err("llama-server could not open this model because the file may be incomplete, memory may be low, or llama.cpp may need updating.".into());
                     }
                 }
+            }
+            if ready {
+                return Ok(());
             }
             drop(slot);
             std::thread::sleep(Duration::from_millis(300));
         }
-        Err("The model needs too long to open. Try a smaller one.".into())
+        let mut slot = running();
+        if slot.as_ref().is_some_and(|server| server.base == self.0) {
+            *slot = None;
+        }
+        Err("The model took too long to open.".into())
     }
 }
 
 impl Drop for InUse {
     fn drop(&mut self) {
-        if let Some(server) = running().as_mut().filter(|server| server.base == self.0) {
+        let mut slot = running();
+        if let Some(server) = slot.as_mut().filter(|server| server.base == self.0) {
             server.users -= 1;
             server.last_used = Instant::now();
+            if server.stopping || matches!(server.child.try_wait(), Ok(Some(_))) {
+                *slot = None;
+            }
         }
     }
 }
@@ -338,6 +365,8 @@ fn spawn(program: &Path, model: &Path) -> Result<Running, String> {
         model: model.to_owned(),
         base: format!("http://127.0.0.1:{port}"),
         users: 0,
+        owner: None,
+        stopping: false,
         last_used: Instant::now(),
     })
 }
@@ -347,18 +376,33 @@ fn close_when_idle() {
         std::thread::sleep(Duration::from_secs(20));
         let mut slot = running();
         match slot.as_ref() {
-            None => return,
-            Some(server) if server.users == 0 && server.last_used.elapsed() > IDLE => {
+            Some(server) if server.users > 0 || server.last_used.elapsed() <= IDLE => continue,
+            _ => {
                 *slot = None;
+                REAPER_RUNNING.store(false, Ordering::Relaxed);
                 return;
             }
-            Some(_) => {}
+        }
+    }
+}
+
+/// Interrupt a pending HTTP read only for the cancelled job's own server.
+pub fn cancel(owner: std::thread::ThreadId) {
+    let mut slot = running();
+    if let Some(server) = slot.as_mut().filter(|server| server.owner == Some(owner)) {
+        // The request thread reaps the child when the socket closes.
+        if server.users > 0 {
+            server.stopping = true;
+            let _ = server.child.kill();
+        } else {
+            *slot = None;
         }
     }
 }
 
 /// Stops only the copy that this program started.
 pub fn stop() {
+    CLOSED.store(true, Ordering::Relaxed);
     *running() = None;
 }
 
@@ -471,7 +515,7 @@ mod tests {
 
     #[test]
     fn parallel_answers_keep_page_order() {
-        assert_eq!([3, 4, 7, 8].map(slots), [1, 2, 2, 8]);
+        assert_eq!([1, 2, 3, 4, 7, 8].map(slots), [1, 1, 1, 2, 2, 8]);
         let barrier = std::sync::Barrier::new(2);
         let result = translate_with(
             "First.\n\nSecond.",
@@ -510,8 +554,42 @@ mod tests {
     }
 
     #[cfg(unix)]
+    static SERVER_TEST: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_slow_start_closes_only_its_own_server() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = SERVER_TEST.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("slow");
+        std::fs::write(&program, "#!/bin/sh\nexec sleep 10\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let worker = std::thread::spawn(move || {
+            translate(
+                program.to_str().unwrap(),
+                program.to_str().unwrap(),
+                "Hello.",
+                &Glossary::default(),
+                &|| false,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while running().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cancel(std::thread::current().id());
+        assert!(running().is_some());
+        cancel(worker.thread().id());
+        assert!(worker.join().unwrap().is_err());
+        assert!(running().is_none());
+        assert!(Instant::now() < deadline);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_program_that_stops_at_once_gives_a_clear_message() {
+        let _guard = SERVER_TEST.lock().unwrap();
         let model = tempfile::NamedTempFile::new().unwrap();
         let program = crate::tts::find_tool("false").unwrap();
         let error = translate(

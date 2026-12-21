@@ -53,6 +53,22 @@ pub fn looks_like_code(line: &str) -> bool {
         .iter()
         .any(|mark| text.contains(mark));
     let opening = CODE_STARTS.iter().any(|start| text.starts_with(start));
+    // A printed prose line can end at a semicolon inside a sentence.
+    if text.ends_with(';')
+        && words > 9
+        && !operator
+        && !opening
+        && !text.contains([
+            '=', '{', '}', '[', ']', '"', '_', '+', '$', '<', '>', '|', '&',
+        ])
+        && !text.contains("()")
+        && !text[..text.len() - 1].contains(';')
+        && !text
+            .match_indices('(')
+            .any(|(at, _)| text[..at].ends_with(char::is_alphanumeric))
+    {
+        return false;
+    }
     if text.ends_with([';', '{', '}']) || (!sentence && (operator || opening)) {
         return true;
     }
@@ -76,6 +92,33 @@ pub fn looks_like_code(line: &str) -> bool {
     !sentence && marks >= 3 && marks * 8 >= text.chars().count()
 }
 
+/// Reflow the untranslated PDF pane with the same boundaries as translation.
+pub(crate) fn reflow(text: &str) -> String {
+    parts(text)
+        .into_iter()
+        .map(|part| match part {
+            Part::Blank => String::new(),
+            Part::Code(line) | Part::Prose(line) => line,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn separate_line(line: &str) -> bool {
+    let number = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    line.contains(['\t', '|'])
+        || line.contains("  ")
+        || line.starts_with("- ")
+        || line.starts_with("* ")
+        || (number.len() < line.len() && (number.starts_with(". ") || number.starts_with(") ")))
+        || (line.split_whitespace().count() <= 8
+            && !line.ends_with(['.', ',', '?', '!'])
+            && line.starts_with(char::is_uppercase)
+            && line.split_whitespace().all(|w| {
+                w.starts_with(char::is_uppercase) || matches!(w, "of" | "and" | "the" | "in" | "to")
+            }))
+}
+
 /// Splits a page into code lines and whole paragraphs.
 pub(crate) fn parts(text: &str) -> Vec<Part> {
     let mut widths: Vec<usize> = text
@@ -90,8 +133,11 @@ pub(crate) fn parts(text: &str) -> Vec<Part> {
         .map_or(usize::MAX, |median| median * 3 / 4);
     let mut out: Vec<Part> = Vec::new();
     let mut previous = 0;
+    let mut separate = false;
     for raw in text.lines() {
         let line = raw.trim();
+        let boundary = separate;
+        separate = separate_line(line);
         if line.is_empty() {
             out.push(Part::Blank);
         } else if looks_like_code(raw) {
@@ -100,7 +146,7 @@ pub(crate) fn parts(text: &str) -> Vec<Part> {
             let bullet = line.starts_with(['•', '\u{f0a1}', '\u{f0a7}', '■', '–', '▪']);
             let continues = line.starts_with(|c: char| c.is_lowercase()) || previous >= full;
             match out.last_mut() {
-                Some(Part::Prose(open)) if continues && !bullet => {
+                Some(Part::Prose(open)) if continues && !bullet && !boundary && !separate => {
                     if !open.ends_with('-') {
                         open.push(' ');
                     }
@@ -236,7 +282,12 @@ pub(crate) fn code_words(mut text: &str) -> Vec<(usize, &str)> {
             .strip_suffix("’s")
             .or_else(|| core.strip_suffix("'s"))
             .unwrap_or(core);
-        if is_code_word(core) {
+        // Some typesetters insert a zero-width joiner before the operator.
+        let increment = core.strip_suffix("++").is_some_and(|name| {
+            let name = name.trim_end_matches('\u{200d}');
+            !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        });
+        if increment || is_code_word(core) {
             words.push((start, core));
         }
     }
@@ -402,6 +453,7 @@ fn request(url: &str, batch: &[String]) -> Result<Vec<String>, String> {
     Ok(texts)
 }
 
+static CLOSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static STARTED: Mutex<Option<Child>> = Mutex::new(None);
 
 fn program() -> Option<PathBuf> {
@@ -421,7 +473,8 @@ fn program() -> Option<PathBuf> {
 
 /// Starts the installed LibreTranslate when the address is this computer.
 fn start(base: &str) -> Result<(), String> {
-    const ADVICE: &str = "LibreTranslate is not running. Install it with `pip install libretranslate`, or choose another engine in AI Setup.";
+    const ADVICE: &str =
+        "LibreTranslate is not running, so start it or choose another engine in AI Setup.";
     if !matches!(host(base), "127.0.0.1" | "localhost") {
         return Err(format!("LibreTranslate is not running at {}.", host(base)));
     }
@@ -431,6 +484,9 @@ fn start(base: &str) -> Result<(), String> {
         .and_then(|port| port.parse::<u16>().ok())
         .unwrap_or(5000);
     let mut slot = STARTED.lock().unwrap_or_else(|err| err.into_inner());
+    if CLOSED.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("LibreTranslate was closed.".into());
+    }
     let running = slot
         .as_mut()
         .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
@@ -452,16 +508,22 @@ fn start(base: &str) -> Result<(), String> {
             .map_err(|err| format!("Could not start LibreTranslate: {err}"))?;
         *slot = Some(child);
     }
+    drop(slot);
     let deadline = Instant::now() + Duration::from_secs(90);
     let check = agent(2, 5);
     while Instant::now() < deadline {
         if check.get(&format!("{base}/languages")).call().is_ok() {
             return Ok(());
         }
+        let mut slot = STARTED.lock().unwrap_or_else(|err| err.into_inner());
+        if slot.is_none() {
+            return Err("LibreTranslate was closed.".into());
+        }
         if let Some(Ok(Some(status))) = slot.as_mut().map(Child::try_wait) {
             *slot = None;
             return Err(format!("LibreTranslate stopped while starting ({status}). Its Persian model may be missing."));
         }
+        drop(slot);
         std::thread::sleep(Duration::from_millis(500));
     }
     Err("LibreTranslate is still starting. The first time it downloads its Persian model, so try again in a few minutes.".to_owned())
@@ -469,11 +531,11 @@ fn start(base: &str) -> Result<(), String> {
 
 /// Stops only the copy that this program started.
 pub fn stop() {
-    if let Ok(mut slot) = STARTED.try_lock() {
-        if let Some(mut child) = slot.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+    CLOSED.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut slot = STARTED.lock().unwrap_or_else(|err| err.into_inner());
+    if let Some(mut child) = slot.take() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -489,6 +551,28 @@ file, err := os.OpenFile(\"foo\", os.O_RDONLY, 0644)
 
 TYPES OF PROBES
 The container is restarted.";
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_during_libre_startup_reaps_the_child() {
+        let child = crate::process::command("sleep").arg("10").spawn().unwrap();
+        *STARTED.lock().unwrap() = Some(child);
+        let worker = std::thread::spawn(|| start("http://127.0.0.1:0"));
+        std::thread::sleep(Duration::from_millis(100));
+        stop();
+        assert!(worker.join().unwrap().is_err());
+        assert!(STARTED.lock().unwrap().is_none());
+        CLOSED.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[test]
+    fn reflow_preserves_structured_lines() {
+        let structured = "User Space\nlowercase heading text.\n- first\n- second\n1. first\n2) second\nname  value\nalpha  beta\n$ echo hello";
+        assert_eq!(reflow(structured), structured);
+        assert_eq!(reflow("The first group contains all of the smaller services (including the browser);\nthe rest are utilities."), "The first group contains all of the smaller services (including the browser); the rest are utilities.");
+        assert!(looks_like_code("return sum(a, b, c, d, e, f, g, h, i, j);"));
+        assert_eq!(reflow("A long sentence about operating systems and their many features\ncontinues here.\n\nNext."), "A long sentence about operating systems and their many features continues here.\n\nNext.");
+    }
 
     #[test]
     fn broken_lines_become_paragraphs_and_code_stays_exact() {
@@ -558,6 +642,10 @@ The container is restarted.";
 
     #[test]
     fn symbols_and_expressions_round_trip() {
+        assert_eq!(
+            code_words("C\u{200d}++ and i++."),
+            [(0, "C\u{200d}++"), (11, "i++")]
+        );
         let code = [
             "*",
             "?",

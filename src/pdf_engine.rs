@@ -78,6 +78,20 @@ impl WordBox {
     }
 }
 
+fn pdf_error(stderr: &[u8]) -> String {
+    let error = String::from_utf8_lossy(stderr);
+    if error.contains("Incorrect password") {
+        "This PDF requires a password to open.".into()
+    } else if error.contains("Syntax Error") {
+        "This PDF appears to be damaged or incomplete.".into()
+    } else {
+        format!(
+            "Could not read this PDF: {}",
+            error.lines().next().unwrap_or("unknown error")
+        )
+    }
+}
+
 /// Reads PDF title, total page count, and page aspect ratio using native Poppler `pdfinfo`.
 pub fn inspect_pdf(path: &Path) -> Result<PdfMetadata, String> {
     let output = poppler_command("pdfinfo")
@@ -86,8 +100,7 @@ pub fn inspect_pdf(path: &Path) -> Result<PdfMetadata, String> {
         .map_err(|e| format!("Failed to run `pdfinfo` (check your Poppler installation): {e}"))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("pdfinfo error: {}", stderr.trim()));
+        return Err(pdf_error(&output.stderr));
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -532,8 +545,7 @@ pub fn extract_page_text(path: &Path, page: usize) -> Result<String, String> {
         .map_err(|e| format!("Failed to run `pdftotext`: {e}"))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("pdftotext error on page {page}: {}", stderr.trim()));
+        return Err(pdf_error(&output.stderr));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -590,6 +602,14 @@ mod tests {
             .unwrap();
         assert!(xml.status.success());
         assert!(String::from_utf8_lossy(&xml.stdout).contains("<pdf2xml"));
+    }
+
+    #[test]
+    fn password_and_damage_have_short_explanations() {
+        assert!(pdf_error(b"Command Line Error: Incorrect password").contains("password"));
+        let pdf = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(pdf.path(), b"%PDF-1.5").unwrap();
+        assert!(inspect_pdf(pdf.path()).err().unwrap().contains("damaged"));
     }
 
     #[test]

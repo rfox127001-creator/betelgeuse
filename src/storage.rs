@@ -56,7 +56,7 @@ impl WordSpan {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BookNote {
     pub page: usize,
     pub quote: String,
@@ -163,6 +163,12 @@ pub struct AppState {
     pub active_tab_index: usize,
     pub translator: TranslatorConfig,
     pub books: HashMap<String, BookState>,
+    /// What went wrong while loading, to tell the reader once.
+    #[serde(skip)]
+    pub load_error: Option<String>,
+    /// The saved file can neither be read nor copied, so it is never overwritten.
+    #[serde(skip)]
+    pub keep_file: bool,
 }
 
 impl Default for AppState {
@@ -201,6 +207,8 @@ impl Default for AppState {
             active_tab_index: 0,
             translator: TranslatorConfig::default(),
             books: HashMap::new(),
+            load_error: None,
+            keep_file: false,
         }
     }
 }
@@ -213,7 +221,7 @@ mod tests {
     fn legacy_preferences_and_translations_survive_new_defaults() {
         let state: AppState = serde_json::from_str(
             r#"{
-            "eye_tone": "WarmSepia", "continuous_scroll": false,
+            "future_option": 17, "eye_tone": "WarmSepia", "continuous_scroll": false,
             "zoom_percent": 150, "fit_width": false,
             "books": {"test.pdf": {"last_page": 2, "bookmarks": [2],
                 "notes": [], "translations": {"2": "ترجمه"}}}
@@ -236,7 +244,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state.json");
         fs::write(&path, "{broken").unwrap();
-        assert!(load_state_from(&path).books.is_empty());
+        let state = load_state_from(&path);
+        assert!(state.books.is_empty());
+        assert!(state.load_error.is_some());
+        assert!(!state.keep_file);
         let kept = dir.path().join("state.unreadable.json");
         assert_eq!(fs::read_to_string(kept).unwrap(), "{broken");
 
@@ -245,6 +256,89 @@ mod tests {
         let backup = dir.path().join("backup.json");
         export_study_backup(&state, &backup).unwrap();
         assert!(!fs::read_to_string(backup).unwrap().contains("secret-key"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_folder_keeps_the_last_translation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let original = r#"{"books":{"book":{"translations":{"1":"saved"}}}}"#;
+        fs::write(&path, original).unwrap();
+        let mut saved = Saved {
+            revision: revision(&path).unwrap(),
+            other: FromOtherWindow::default(),
+        };
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        // Privileged test runners may still be able to create files there.
+        if tempfile::tempfile_in(dir.path()).is_err() {
+            assert!(write_state(&path, &mut AppState::default(), &mut saved).is_err());
+            assert_eq!(fs::read_to_string(path).unwrap(), original);
+        }
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn two_windows_keep_the_work_of_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let save = |state: &AppState, writer: &StateWriter| writer.save(state, Some(1));
+        let (tx, rx) = mpsc::channel();
+        let writer = || {
+            let tx = tx.clone();
+            StateWriter::new(path.clone(), move |_, result| tx.send(result).unwrap())
+        };
+        let (first, second) = (writer(), writer());
+        let with = |page: usize| {
+            let mut state = AppState::default();
+            let book = state.books.entry("book".into()).or_default();
+            book.translations.insert(page, format!("page {page}"));
+            book.bookmarks.push(page);
+            state
+        };
+        let (mut ours, theirs) = (with(1), with(2));
+        let pages = || {
+            let book = load_state_from(&path).books.remove("book").unwrap();
+            let mut pages: Vec<_> = book.translations.into_keys().collect();
+            pages.sort_unstable();
+            (pages, book.bookmarks)
+        };
+        save(&ours, &first);
+        rx.recv().unwrap().unwrap();
+        save(&theirs, &second);
+        rx.recv().unwrap().unwrap();
+        assert_eq!(pages(), (vec![1, 2], vec![1, 2]));
+        // A second save of the same window must not lose the other's page again.
+        ours.books
+            .get_mut("book")
+            .unwrap()
+            .translations
+            .insert(3, "page 3".into());
+        for _ in 0..2 {
+            save(&ours, &first);
+            rx.recv().unwrap().unwrap();
+        }
+        assert_eq!(pages(), (vec![1, 2, 3], vec![1, 2]));
+        // What this window deletes stays deleted.
+        ours.books.get_mut("book").unwrap().bookmarks.clear();
+        save(&ours, &first);
+        rx.recv().unwrap().unwrap();
+        assert_eq!(pages().1, [2]);
+    }
+
+    #[test]
+    fn failed_preference_saves_report_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "x").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let blocked = StateWriter::new(path.join("state.json"), move |_, result| {
+            tx.send(result).unwrap()
+        });
+        blocked.save(&AppState::default(), None);
+        drop(blocked);
+        assert!(rx.try_recv().unwrap().is_err());
     }
 
     #[test]
@@ -336,14 +430,138 @@ pub fn load_state() -> AppState {
 }
 
 fn load_state_from(path: &Path) -> AppState {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return AppState::default();
+    let raw = match fs::read(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return AppState::default(),
+        Err(_) => {
+            return AppState {
+                load_error: Some(
+                    "The saved data cannot be read, so changes are not saved to protect it.".into(),
+                ),
+                keep_file: true,
+                ..AppState::default()
+            }
+        }
     };
-    serde_json::from_str(&raw).unwrap_or_else(|_| {
-        // The next save would overwrite the file, so keep the unreadable study data.
-        let _ = fs::copy(path, path.with_extension("unreadable.json"));
-        AppState::default()
+    serde_json::from_slice(&raw).unwrap_or_else(|_| {
+        // The next save replaces the file, so the damaged one is kept under a free name.
+        let copy = (0..100)
+            .map(|n| match n {
+                0 => path.with_extension("unreadable.json"),
+                n => path.with_extension(format!("unreadable-{n}.json")),
+            })
+            .find(|copy| !copy.exists())
+            .filter(|copy| fs::copy(path, copy).is_ok());
+        AppState {
+            keep_file: copy.is_none(),
+            load_error: Some(match copy {
+                Some(copy) => format!(
+                    "The saved data was damaged. Betelgeuse started fresh and kept the old file as {}.",
+                    copy.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                None => "The saved data is damaged and could not be copied, so changes are not saved to protect it.".into(),
+            }),
+            ..AppState::default()
+        }
     })
+}
+
+/// What another window saved and this one does not have.
+/// Only additions are kept, so something deleted here later stays deleted.
+#[derive(Default)]
+struct FromOtherWindow {
+    books: HashMap<String, BookState>,
+    vocabulary: Vec<VocabEntry>,
+}
+
+impl FromOtherWindow {
+    fn find(ours: &AppState, mut saved: AppState) -> Self {
+        for (path, book) in &mut saved.books {
+            let Some(own) = ours.books.get(path) else {
+                continue;
+            };
+            book.bookmarks.retain(|page| !own.bookmarks.contains(page));
+            book.notes.retain(|note| !own.notes.contains(note));
+            book.translations
+                .retain(|page, _| !own.translations.contains_key(page));
+            let new = &book.translations;
+            book.translated_by.retain(|page, _| new.contains_key(page));
+            book.ocr_pages
+                .retain(|page, _| !own.ocr_pages.contains_key(page));
+        }
+        saved
+            .vocabulary
+            .retain(|entry| !ours.vocabulary.contains(entry));
+        Self {
+            books: saved.books,
+            vocabulary: saved.vocabulary,
+        }
+    }
+
+    fn add_to(&self, state: &mut AppState) {
+        for (path, extra) in &self.books {
+            let Some(book) = state.books.get_mut(path) else {
+                state.books.insert(path.clone(), extra.clone());
+                continue;
+            };
+            for page in &extra.bookmarks {
+                if !book.bookmarks.contains(page) {
+                    book.bookmarks.push(*page);
+                }
+            }
+            book.bookmarks.sort_unstable();
+            for note in &extra.notes {
+                if !book.notes.contains(note) {
+                    book.notes.push(note.clone());
+                }
+            }
+            for (page, text) in &extra.translations {
+                if !book.translations.contains_key(page) {
+                    book.translations.insert(*page, text.clone());
+                    if let Some(engine) = extra.translated_by.get(page) {
+                        book.translated_by.insert(*page, engine.clone());
+                    }
+                }
+            }
+            for (page, text) in &extra.ocr_pages {
+                book.ocr_pages.entry(*page).or_insert_with(|| text.clone());
+            }
+            book.furthest_page = book.furthest_page.max(extra.furthest_page);
+            book.reading_seconds = book.reading_seconds.max(extra.reading_seconds);
+        }
+        for entry in &self.vocabulary {
+            if !state.vocabulary.contains(entry) {
+                state.vocabulary.push(entry.clone());
+            }
+        }
+    }
+}
+
+struct Saved {
+    revision: Option<Revision>,
+    other: FromOtherWindow,
+}
+
+// Atomic replacement changes the inode even when two writes share a timestamp.
+#[derive(PartialEq)]
+struct Revision {
+    modified: std::time::SystemTime,
+    size: u64,
+    #[cfg(unix)]
+    inode: u64,
+}
+
+fn revision(path: &Path) -> io::Result<Option<Revision>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(Revision {
+            modified: meta.modified()?,
+            size: meta.len(),
+            #[cfg(unix)]
+            inode: std::os::unix::fs::MetadataExt::ino(&meta),
+        })),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 struct SaveRequest {
@@ -357,8 +575,15 @@ pub struct StateWriter {
 }
 
 impl StateWriter {
-    pub fn new(path: PathBuf, page_saved: impl Fn(usize, io::Result<()>) + Send + 'static) -> Self {
+    pub fn new(
+        path: PathBuf,
+        page_saved: impl Fn(Option<usize>, io::Result<()>) + Send + 'static,
+    ) -> Self {
         let (sender, receiver) = mpsc::channel::<SaveRequest>();
+        let mut saved = revision(&path).map(|revision| Saved {
+            revision,
+            other: FromOtherWindow::default(),
+        });
         let worker = thread::spawn(move || {
             let mut next = receiver.recv().ok();
             while let Some(mut request) = next.take() {
@@ -372,9 +597,12 @@ impl StateWriter {
                         request = newer;
                     }
                 }
-                let result = write_state(&path, &request.state);
-                if let Some(page) = request.queue_page {
-                    page_saved(page, result);
+                let result = match &mut saved {
+                    Ok(saved) => write_state(&path, &mut request.state, saved),
+                    Err(err) => Err(io::Error::new(err.kind(), err.to_string())),
+                };
+                if request.queue_page.is_some() || result.is_err() {
+                    page_saved(request.queue_page, result);
                 }
                 if next.is_none() {
                     next = receiver.recv().ok();
@@ -406,10 +634,27 @@ impl Drop for StateWriter {
     }
 }
 
-fn write_state(path: &Path, state: &AppState) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+fn write_state(path: &Path, state: &mut AppState, saved: &mut Saved) -> io::Result<()> {
+    if state.keep_file {
+        return Err(io::Error::other(
+            "the saved data on the disk is damaged and is left as it is",
+        ));
     }
+    let folder = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(folder)?;
+    // Lock the directory, since the file itself is replaced by rename.
+    // Where locks do not exist, as on some network folders, saving still works.
+    #[cfg(unix)]
+    let _lock = fs::File::open(folder).inspect(|dir| {
+        let _ = dir.lock();
+    });
+    if revision(path)? != saved.revision {
+        // Another window saved in the meantime. If the file is damaged, ours replaces it.
+        if let Ok(other) = serde_json::from_slice(&fs::read(path).unwrap_or_default()) {
+            saved.other = FromOtherWindow::find(state, other);
+        }
+    }
+    saved.other.add_to(state);
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_extension(format!("{}-{serial}.tmp", std::process::id()));
@@ -425,8 +670,12 @@ fn write_state(path: &Path, state: &AppState) -> io::Result<()> {
         let mut file = io::BufWriter::new(file);
         serde_json::to_writer_pretty(&mut file, state)?;
         file.flush()?;
+        file.get_ref().sync_data()?;
         drop(file);
-        fs::rename(&temp, path)
+        let next = revision(&temp)?;
+        fs::rename(&temp, path)?;
+        saved.revision = next;
+        Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);

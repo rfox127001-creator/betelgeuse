@@ -797,6 +797,25 @@ fn background_translation_respects_edits_and_page_changes() {
     app.state.translator.improve_in_background = false;
     app.prepare_from(2);
     assert!(app.prepare_pages.is_empty());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.preparing = Some(cancel.clone());
+    let mut other = BookTab::new(1, &app.state);
+    other.current_book = Some("other.pdf".into());
+    app.tabs.push(other);
+    app.activate_tab(app.tabs.len() - 1);
+    assert!(cancel.load(Ordering::Relaxed));
+    app.apply_prepared(
+        1,
+        translator::BUILT_IN.into(),
+        None,
+        Ok(Some("late".into())),
+    );
+    assert!(app
+        .state
+        .books
+        .get("other.pdf")
+        .is_none_or(|book| book.translations.is_empty()));
 }
 
 #[test]
@@ -848,7 +867,10 @@ fn offline_model_setup_says_what_is_missing() {
     ui.frame(&mut test.app, vec![]);
     let frame = ui.frame(&mut test.app, vec![]);
     let choice = locate_label(&frame, "Small AI model (offline, from a file)").unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    test.app.preparing = Some(cancel.clone());
     ui.click(&mut test.app, choice);
+    assert!(cancel.load(Ordering::Relaxed));
     test.app.state.translator.offline_program = "/nowhere/llama-server".into();
     let frame = ui.frame(&mut test.app, vec![]);
     assert!(locate_label(&frame, "1. Model: none chosen").is_some());

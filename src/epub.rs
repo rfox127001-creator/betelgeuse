@@ -609,6 +609,8 @@ fn parse_xhtml(
     let mut stack = Vec::new();
     let mut skipped = 0;
     let mut svg = 0usize;
+    // Depth and separator for the two direct children of a MathML operator.
+    let mut operators = Vec::new();
     let mut kind = BlockKind::Paragraph;
     let mut text = String::new();
     let mut direction = None;
@@ -647,7 +649,7 @@ fn parse_xhtml(
             }
             text.clear();
         };
-    walk_xml(xml, |event| match event {
+    let read = walk_chapter(xml, |event| match event {
         Xml::Start(tag, attrs) => {
             if tag == "link"
                 && attr(&attrs, "rel").is_some_and(|rel| {
@@ -740,6 +742,15 @@ fn parse_xhtml(
                         '\u{2028}'
                     }),
                     "td" | "th" => text.push(' '),
+                    "msup" | "msub" | "mfrac" if svg == 0 => {
+                        text.push('(');
+                        let separator = match tag.as_str() {
+                            "msup" => ")^(",
+                            "msub" => ")_(",
+                            _ => ")/(",
+                        };
+                        operators.push((stack.len(), Some(separator)));
+                    }
                     // A formula inside a sentence belongs to the sentence.
                     "img" if attr(&attrs, "data-tex").is_some() => {
                         let tex = attr(&attrs, "data-tex").unwrap_or("").trim();
@@ -812,6 +823,10 @@ fn parse_xhtml(
                 }
                 if !ignore {
                     match tag.as_str() {
+                        "msup" | "msub" | "mfrac" if svg == 0 => {
+                            operators.pop();
+                            text.push(')');
+                        }
                         "svg" => svg = svg.saturating_sub(1),
                         "li" => {
                             items.pop();
@@ -822,13 +837,29 @@ fn parse_xhtml(
                         _ => {}
                     }
                 }
+                if let Some((depth, separator)) = operators.last_mut() {
+                    if !ignore && *depth == stack.len() {
+                        if let Some(symbol) = separator.take() {
+                            text.push_str(symbol);
+                        }
+                    }
+                }
                 direction = previous_dir;
             }
         }
         Xml::Text(value) if skipped == 0 && svg == 0 => text.push_str(&value),
         _ => {}
-    })?;
+    });
     flush(&mut blocks, &mut text, kind, direction, items.last_mut());
+    if read.is_err() {
+        // One damaged chapter must not keep the whole book closed.
+        blocks.push(Block {
+            kind: BlockKind::Paragraph,
+            text: "[The rest of this chapter is damaged in the book file.]".to_owned(),
+            rtl: None,
+            list: None,
+        });
+    }
     Ok(blocks)
 }
 
@@ -851,7 +882,11 @@ enum Xml {
     Text(String),
 }
 
-fn start(tag: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<(String, Attributes), String> {
+fn start(
+    tag: &BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+    tolerant: bool,
+) -> Result<(String, Attributes), String> {
     let name = String::from_utf8_lossy(tag.local_name().as_ref()).into_owned();
     let attributes = tag
         .attributes()
@@ -864,6 +899,7 @@ fn start(tag: &BytesStart<'_>, reader: &Reader<&[u8]>) -> Result<(String, Attrib
                 .into_owned();
             Ok((key, value))
         })
+        .filter(|attribute| !tolerant || attribute.is_ok())
         .collect::<Result<_, String>>()?;
     Ok((name, attributes))
 }
@@ -894,17 +930,55 @@ fn utf8_xml(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
         .map_err(|err| err.to_string())
 }
 
-fn walk_xml(xml: &[u8], mut visit: impl FnMut(Xml)) -> Result<(), String> {
+fn walk_xml(xml: &[u8], visit: impl FnMut(Xml)) -> Result<(), String> {
+    read_xml(xml, false, visit)
+}
+
+/// Chapters of real books have unclosed or crossed tags; a reader still shows them.
+fn walk_chapter(xml: &[u8], mut visit: impl FnMut(Xml)) -> Result<(), String> {
+    let mut open: Vec<String> = Vec::new();
+    let result = read_xml(xml, true, |event| match event {
+        Xml::Start(name, attrs) => {
+            let empty = matches!(
+                name.as_str(),
+                "br" | "hr" | "img" | "meta" | "link" | "col" | "input" | "wbr"
+            );
+            visit(Xml::Start(name.clone(), attrs));
+            if empty {
+                visit(Xml::End(name));
+            } else {
+                open.push(name);
+            }
+        }
+        Xml::End(name) => {
+            // An end without a start is ignored; otherwise everything inside it ends too.
+            if let Some(at) = open.iter().rposition(|tag| *tag == name) {
+                while open.len() > at {
+                    visit(Xml::End(open.pop().unwrap()));
+                }
+            }
+        }
+        text => visit(text),
+    });
+    while let Some(name) = open.pop() {
+        visit(Xml::End(name));
+    }
+    result
+}
+
+fn read_xml(xml: &[u8], tolerant: bool, mut visit: impl FnMut(Xml)) -> Result<(), String> {
     let xml = utf8_xml(xml)?;
     let mut reader = Reader::from_reader(xml.as_ref());
+    reader.config_mut().check_end_names = !tolerant;
+    reader.config_mut().allow_unmatched_ends = tolerant;
     loop {
         match reader.read_event().map_err(|err| err.to_string())? {
             Event::Start(tag) => {
-                let (name, attrs) = start(&tag, &reader)?;
+                let (name, attrs) = start(&tag, &reader, tolerant)?;
                 visit(Xml::Start(name, attrs));
             }
             Event::Empty(tag) => {
-                let (name, attrs) = start(&tag, &reader)?;
+                let (name, attrs) = start(&tag, &reader, tolerant)?;
                 visit(Xml::Start(name.clone(), attrs));
                 visit(Xml::End(name));
             }
@@ -946,6 +1020,38 @@ mod tests {
     use super::*;
     use std::io::{Cursor, Write};
     use zip::write::SimpleFileOptions;
+
+    #[test]
+    fn inline_formulas_keep_operators_and_group_nested_arguments() {
+        let xml = br#"<p>Area <math><msup><mi>x</mi><mn>2</mn></msup></math>.</p>
+            <p><math><mfrac><msub><mi>x</mi><mi>i</mi></msub><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow></mfrac></math></p>
+            <p>See <img data-tex="\(a+b\)"/> here.</p>"#;
+        let blocks = parse_xhtml(xml, "chapter.xhtml", |_, _| {}).unwrap();
+        assert_eq!(blocks[0].text, "Area (x)^(2).");
+        assert_eq!(blocks[1].text, "((x)_(i))/(a+b)");
+        assert_eq!(blocks[2].text, "See a+b here.");
+    }
+
+    #[test]
+    fn damaged_chapters_show_what_can_be_read() {
+        let texts = |xml: &str| -> Vec<String> {
+            parse_xhtml(xml.as_bytes(), "chapter.xhtml", |_, _| {})
+                .unwrap()
+                .into_iter()
+                .map(|block| block.text)
+                .collect()
+        };
+        assert_eq!(texts("<html><p>One</p><p>cut off"), ["One", "cut off"]);
+        assert_eq!(texts("<body><p>One<p>Two</body>"), ["One", "Two"]);
+        assert_eq!(
+            texts("<p>a <b><i>b</b></i> c</p></div><p>d</p>"),
+            ["a b c", "d"]
+        );
+        assert_eq!(texts("<p>a<br>b</p><p x=1 y>c</p>"), ["a\nb", "c"]);
+        let broken = texts("<p>One</p><p>Two</p><!-- never closed");
+        assert_eq!(broken[..2], ["One", "Two"]);
+        assert!(broken[2].contains("damaged"));
+    }
 
     #[test]
     fn loads_spine_in_order_and_extracts_headings_paragraphs_and_persian() {

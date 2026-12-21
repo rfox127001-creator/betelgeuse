@@ -146,6 +146,7 @@ enum BgEvent {
     },
     AiSetup(ai_setup::AiSetupEvent),
     VoiceInstalled(Result<(), String>),
+    SaveFailed(String),
     QueuePageSaved(usize, std::io::Result<()>),
     SearchDone {
         document_id: u64,
@@ -279,6 +280,7 @@ struct SmartPdfReaderApp {
     translation_queue: Option<TranslationQueue>,
     prepare_pages: Vec<usize>,
     preparing: Option<Arc<AtomicBool>>,
+    preparation_thread: Option<std::thread::ThreadId>,
     ai_setup: ai_setup::AiSetup,
     status_msg: String,
     side_open: bool,
@@ -303,7 +305,7 @@ fn main_button(label: &str, selected: bool, accent: Color32) -> egui::Button<'_>
 impl SmartPdfReaderApp {
     fn new(cc: &eframe::CreationContext<'_>, initial_books: Vec<PathBuf>) -> Self {
         let ctx = &cc.egui_ctx;
-        let mut app = Self::with_state(ctx, load_state(), storage::state_file_path());
+        let mut app = Self::initialize(ctx, load_state, storage::state_file_path());
         if !initial_books.is_empty() {
             for path in initial_books {
                 app.open_book(path);
@@ -326,23 +328,44 @@ impl SmartPdfReaderApp {
                 app.status_msg = format!("Restored {restored} book tab(s) from your last session.");
             }
         }
+        if let Some(error) = &app.state.load_error {
+            app.status_msg.clone_from(error);
+        }
         app
     }
 
-    fn with_state(ctx: &egui::Context, mut state: AppState, state_path: PathBuf) -> Self {
+    #[cfg(test)]
+    fn with_state(ctx: &egui::Context, state: AppState, state_path: PathBuf) -> Self {
+        Self::initialize(ctx, || state, state_path)
+    }
+
+    fn initialize(
+        ctx: &egui::Context,
+        load: impl FnOnce() -> AppState,
+        state_path: PathBuf,
+    ) -> Self {
         install_ui_and_persian_fonts(ctx);
         configure_comfortable_style(ctx);
         ctx.options_mut(|options| options.zoom_with_keyboard = false);
-        state.zoom_percent = state.zoom_percent.clamp(ZOOM_MIN as u32, ZOOM_MAX as u32);
         let (bg_tx, bg_rx) = mpsc::channel();
         let covers_dir = state_path.with_file_name("covers");
         let state_writer = StateWriter::new(state_path, {
             let (tx, ctx) = (bg_tx.clone(), ctx.clone());
             move |page, result| {
-                let _ = tx.send(BgEvent::QueuePageSaved(page, result));
+                let event = match (page, result) {
+                    (Some(page), result) => BgEvent::QueuePageSaved(page, result),
+                    (None, Err(err)) => {
+                        BgEvent::SaveFailed(format!("Could not save changes: {err}"))
+                    }
+                    (None, Ok(())) => return,
+                };
+                let _ = tx.send(event);
                 ctx.request_repaint();
             }
         });
+        // Snapshot the revision before reading, so a concurrent save during startup is detected.
+        let mut state = load();
+        state.zoom_percent = state.zoom_percent.clamp(ZOOM_MIN as u32, ZOOM_MAX as u32);
         let mut app = Self {
             applied_eye_profile: None,
             applied_schedule_preset: None,
@@ -374,6 +397,7 @@ impl SmartPdfReaderApp {
             translation_queue: None,
             prepare_pages: Vec::new(),
             preparing: None,
+            preparation_thread: None,
             ai_setup: ai_setup::AiSetup::default(),
             status_msg: String::new(),
             side_open: false,
@@ -1018,6 +1042,9 @@ impl SmartPdfReaderApp {
         if let Some(cancel) = &self.preparing {
             cancel.store(true, Ordering::Relaxed);
         }
+        if let Some(owner) = self.preparation_thread.take() {
+            offline_model::cancel(owner);
+        }
     }
 
     fn prepare_from(&mut self, page: usize) {
@@ -1064,7 +1091,7 @@ impl SmartPdfReaderApp {
         let cancelled = Arc::new(AtomicBool::new(false));
         self.preparing = Some(cancelled.clone());
         let (tx, ctx) = (self.bg_tx.clone(), ctx.clone());
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let result = translate_page(
                 &cfg,
                 &path,
@@ -1082,6 +1109,9 @@ impl SmartPdfReaderApp {
             });
             ctx.request_repaint();
         });
+        if backend == TranslatorBackend::OfflineModel {
+            self.preparation_thread = Some(worker.thread().id());
+        }
     }
 
     fn apply_prepared(
@@ -1091,6 +1121,7 @@ impl SmartPdfReaderApp {
         previous: Option<String>,
         result: Result<Option<String>, String>,
     ) {
+        self.preparation_thread = None;
         // Keep the worker slot until even a cancelled job has finished.
         let Some(cancelled) = self.preparing.take() else {
             return;
@@ -1546,6 +1577,7 @@ impl SmartPdfReaderApp {
                 BgEvent::Queue(update) => self.update_translation_queue(update),
                 BgEvent::VoiceInstalled(result) => self.apply_voice_install(result),
                 BgEvent::AiSetup(event) => self.apply_ai_setup(event),
+                BgEvent::SaveFailed(error) => self.status_msg = error,
                 BgEvent::QueuePageSaved(page, result) => {
                     if let Some(queue) = &mut self.translation_queue {
                         queue.pending_saves -= 1;

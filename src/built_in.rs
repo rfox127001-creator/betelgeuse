@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use crate::glossary::Glossary;
 
-pub const MISSING: &str = "The English-Persian model files were not found. Betelgeuse looks in its own data folder (translation/en_fa) and in the LibreTranslate model folder.";
+pub const MISSING: &str = "The English-Persian model files were not found in translation/en_fa or the LibreTranslate model folder.";
 
 /// A folder that holds `model/model.bin` and `sentencepiece.model`.
 fn is_model(folder: &Path) -> bool {
@@ -56,11 +56,10 @@ pub(crate) fn sentences(text: &str) -> Vec<&str> {
             .trim_start_matches(|c: char| c.is_whitespace() || "\"'“‘([".contains(c))
             .chars()
             .next();
-        let opener = bare
-            .trim_start_matches(['"', '\'', '“', '‘', '(', '['])
-            .to_lowercase();
-        // `J. Smith`: one letter with a dot is part of a name.
-        let initial = opener.len() == 2 && opener.starts_with(|c: char| c.is_ascii_alphabetic());
+        let opener = bare.trim_start_matches(['"', '\'', '“', '‘', '(', '[']);
+        // Keep initials in J. Smith, but end a sentence after a variable like x.
+        let initial = opener.len() == 2 && opener.starts_with(|c: char| c.is_ascii_uppercase());
+        let opener = opener.to_lowercase();
         // A lone `?` or a macro such as `assert_eq!` is part of its sentence.
         let has_word = opener.contains(char::is_alphanumeric);
         let ends = (has_word && bare.ends_with(['?', '؟']))
@@ -176,7 +175,7 @@ mod engine {
         let mut slot = OPEN.lock().unwrap_or_else(|err| err.into_inner());
         if slot.is_none() {
             let folder = super::find_model().ok_or(super::MISSING)?;
-            *slot = Some(open(&folder).map_err(explain)?);
+            *slot = Some(open(&folder).map_err(|_| "The English-Persian model could not be opened, so check that its files are complete and readable.")?);
         }
         let mut options: TranslationOptions<String, String> = TranslationOptions {
             beam_size: 4,
@@ -200,6 +199,105 @@ mod engine {
 }
 
 #[cfg(any(feature = "built-in-translator", test))]
+fn programming_call(source: &str, answer: &mut String) {
+    // Only repair a single telephone noun with evidence of a function invocation.
+    let Some((before, after)) = answer.split_once("تماس") else {
+        return;
+    };
+    if before.ends_with(char::is_alphabetic)
+        || after.starts_with(char::is_alphabetic)
+        || after.contains("تماس")
+        || after.starts_with(" بگیر")
+    {
+        return;
+    }
+    let lower = source.to_ascii_lowercase();
+    let phrase = |pattern: &str| {
+        lower.match_indices(pattern).find_map(|(at, matched)| {
+            let rest = &lower[at + matched.len()..];
+            (!lower[..at].ends_with(char::is_alphanumeric)
+                && !rest.starts_with(char::is_alphanumeric))
+            .then_some(rest)
+        })
+    };
+    let target = phrase("calling").or_else(|| phrase("call to"));
+    let identifier = target.is_some_and(|tail| {
+        let name = tail
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['.', ',', ';']);
+        (name.len() == 1 && name != "a" && name.starts_with(|c: char| c.is_ascii_lowercase()))
+            || name.contains(['(', '_'])
+            || name.contains("::")
+    });
+    let technical = [
+        "call stack",
+        "call chain",
+        "calling the method",
+        "calling trait methods",
+    ]
+    .iter()
+    .any(|term| phrase(term).is_some())
+        || (phrase("the call").is_some()
+            && lower.split(|c: char| !c.is_alphabetic()).any(|w| {
+                matches!(
+                    w,
+                    "rust" | "lifetime" | "lifetimes" | "compiler" | "function"
+                )
+            }));
+    if identifier || technical {
+        let start = before.len();
+        let noun = if after.starts_with(" با ") {
+            "تماس با"
+        } else {
+            "تماس"
+        };
+        let end = start + noun.len();
+        answer.replace_range(start..end, "فراخوانی");
+    }
+}
+
+#[cfg(any(feature = "built-in-translator", test))]
+fn mark_source_form(input: &mut String, kept: &mut Vec<String>, unexpected: &str) -> bool {
+    // When the model split a compound or fused two words, keep the original spelling
+    // on the one retry. Never copy the model's invented spelling into the glossary.
+    if unexpected.len() < 4 {
+        return false;
+    }
+    let target = unexpected.to_ascii_lowercase();
+    let lower = input.to_ascii_lowercase();
+    let letter = |c: char| c.is_ascii_alphabetic();
+    for (at, c) in lower.char_indices() {
+        if !letter(c) || lower[..at].ends_with(letter) {
+            continue;
+        }
+        let rest = &lower[at..];
+        let word = rest.split(|c| !letter(c)).next().unwrap();
+        let length = if word.len() > target.len()
+            && (word.starts_with(&target) || word.ends_with(&target))
+        {
+            word.len()
+        } else if target.strip_prefix(word).is_some_and(|tail| {
+            !tail.is_empty()
+                && rest[word.len()..]
+                    .strip_prefix(' ')
+                    .and_then(|s| s.strip_prefix(tail))
+                    .is_some_and(|end| !end.starts_with(letter))
+        }) {
+            target.len() + 1
+        } else {
+            continue;
+        };
+        let mark = format!("ZQ{}", kept.len());
+        kept.push(input[at..at + length].to_owned());
+        input.replace_range(at..at + length, &mark);
+        return true;
+    }
+    false
+}
+
+#[cfg(any(feature = "built-in-translator", test))]
 fn checked_batch(
     sentences: &[&str],
     glossary: &Glossary,
@@ -207,7 +305,7 @@ fn checked_batch(
 ) -> Result<Vec<String>, String> {
     // Restore each sentence before checking its length. Keep the unmarked
     // English for a lost glossary mark or a failed second translation.
-    let protected: Vec<_> = sentences
+    let mut protected: Vec<_> = sentences
         .iter()
         .map(|s| crate::libre::protect(s, glossary))
         .collect();
@@ -215,21 +313,49 @@ fn checked_batch(
     let done = send(&inputs, false)?;
     let mut answers = Vec::with_capacity(done.len());
     let mut failed = Vec::new();
-    for ((&source, (_, kept)), text) in sentences.iter().zip(&protected).zip(done) {
-        let answer = crate::libre::restore(&text, kept)
-            .filter(|answer| crate::inspect::problems(source, answer, &[]).serious == 0);
-        if answer.is_none() {
-            failed.push(answers.len());
+    for ((&source, (input, kept)), text) in sentences.iter().zip(&mut protected).zip(done) {
+        let answer = crate::libre::restore(&text, kept);
+        if let Some(answer) = answer {
+            if crate::inspect::problems(source, &answer, kept).serious == 0 {
+                answers.push(answer);
+                continue;
+            }
+            let marked = crate::inspect::invented(source, &answer, kept)
+                .is_some_and(|word| mark_source_form(input, kept, word));
+            failed.push((answers.len(), marked));
+        } else {
+            failed.push((answers.len(), false));
         }
-        answers.push(answer.unwrap_or_else(|| source.to_owned()));
+        answers.push(source.to_owned());
     }
     if !failed.is_empty() {
-        let plain: Vec<_> = failed.iter().map(|&i| sentences[i]).collect();
-        let retries = send(&plain, true)?;
-        for (index, answer) in failed.into_iter().zip(retries) {
-            if crate::inspect::problems(sentences[index], &answer, &[]).serious == 0 {
+        let retry: Vec<_> = failed
+            .iter()
+            .map(|&(i, marked)| {
+                if marked {
+                    protected[i].0.as_str()
+                } else {
+                    sentences[i]
+                }
+            })
+            .collect();
+        let retries = send(&retry, true)?;
+        for ((index, marked), mut answer) in failed.into_iter().zip(retries) {
+            let kept = &protected[index].1;
+            if marked {
+                let Some(restored) = crate::libre::restore(&answer, kept) else {
+                    continue;
+                };
+                answer = restored;
+            }
+            if crate::inspect::problems(sentences[index], &answer, kept).serious == 0 {
                 answers[index] = answer;
             }
+        }
+    }
+    for ((source, (_, kept)), answer) in sentences.iter().zip(&protected).zip(&mut answers) {
+        if !kept.iter().any(|value| value.contains("تماس")) {
+            programming_call(source, answer);
         }
     }
     Ok(answers)
@@ -267,6 +393,10 @@ mod tests {
             ["Version 1.2 of J. Smith's crate"]
         );
         assert_eq!(sentences("Use * and ? now. The assert_eq! X").len(), 2);
+        assert_eq!(
+            sentences("Call f. Then use x. Ask J. Smith."),
+            ["Call f.", "Then use x.", "Ask J. Smith."]
+        );
         assert!(sentences("  ").is_empty());
     }
 
@@ -292,6 +422,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result, ["بخوانید. file_name را باز کنید. ببندید."]);
+    }
+
+    #[test]
+    fn only_invented_words_retry_and_a_second_invention_falls_back() {
+        let sentences = ["Read it.", "It doesn't outlive x.", "Use the shell."];
+        let answers = checked_batch(
+            &sentences,
+            &Glossary::parse("shell = پوسته (CLI)"),
+            |batch, retry| {
+                if retry {
+                    assert_eq!(batch, ["It doesn't outlive x."]);
+                    Ok(vec!["xghost".into()])
+                } else {
+                    Ok(vec![
+                        "بخوانید.".into(),
+                        "آن را xlive نمی کند".into(),
+                        "از ZQ0 استفاده کنید.".into(),
+                    ])
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            answers,
+            ["بخوانید.", sentences[1], "از پوسته (CLI) استفاده کنید."]
+        );
+    }
+
+    #[test]
+    fn retries_keep_the_source_spelling_of_split_and_fused_words() {
+        let answers = checked_batch(
+            &["Use filehandles.", "Try dyn Read.", "Use indexes."],
+            &Glossary::default(),
+            |batch, retry| {
+                if retry {
+                    assert_eq!(batch, ["Use ZQ0.", "Try ZQ0.", "Use ZQ0."]);
+                    Ok(vec![
+                        "از ZQ0 استفاده کنید.".into(),
+                        "ZQ0 را امتحان کنید.".into(),
+                        "از ZQ0 استفاده کنید.".into(),
+                    ])
+                } else {
+                    Ok(vec![
+                        "file handles".into(),
+                        "dynRead".into(),
+                        "index".into(),
+                    ])
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            answers,
+            [
+                "از filehandles استفاده کنید.",
+                "dyn Read را امتحان کنید.",
+                "از indexes استفاده کنید."
+            ]
+        );
+    }
+
+    #[test]
+    fn telephone_and_ordinary_verbs_stay_unchanged() {
+        for source in [
+            "Answer the call.",
+            "The caller uses a function.",
+            "Recalling g.",
+            "We call this a function.",
+            "Calling a friend.",
+            "Calling my mother.",
+        ] {
+            let mut text = "تماس با دوست".to_owned();
+            programming_call(source, &mut text);
+            assert_eq!(text, "تماس با دوست");
+        }
+        for source in ["Calling h.", "The call to h.", "Calling h()."] {
+            let mut text = "تماس با h".to_owned();
+            programming_call(source, &mut text);
+            assert_eq!(text, "فراخوانی h");
+        }
     }
 
     #[test]
