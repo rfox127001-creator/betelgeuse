@@ -900,11 +900,19 @@ mod tests {
             .unwrap();
         assert!(xml.status.success());
         assert!(String::from_utf8_lossy(&xml.stdout).contains("<pdf2xml"));
+        damaged_file_is_explained();
     }
 
     #[test]
     fn password_and_damage_have_short_explanations() {
         assert!(pdf_error(b"Command Line Error: Incorrect password").contains("password"));
+        assert!(pdf_error(b"Syntax Error: Couldn't read xref table").contains("damaged"));
+        // The Windows build computer has no Poppler; there the installer test checks this.
+        #[cfg(not(windows))]
+        damaged_file_is_explained();
+    }
+
+    fn damaged_file_is_explained() {
         let pdf = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(pdf.path(), b"%PDF-1.5").unwrap();
         assert!(inspect_pdf(pdf.path()).err().unwrap().contains("damaged"));
