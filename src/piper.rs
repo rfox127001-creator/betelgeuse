@@ -10,8 +10,9 @@ use crate::download::{fetch, Progress};
 use crate::process::command;
 use crate::tts::find_tool;
 
+/// One fixed revision: the voice is retrained on `main`, which changes its checksum.
 const VOICE_URL: &str =
-    "https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/reza_ibrahim/medium/";
+    "https://huggingface.co/rhasspy/piper-voices/resolve/614fc090ceb399b07c52e6c9e4c8cc6523a44b9f/fa/fa_IR/reza_ibrahim/medium/";
 const VOICE: &str = "fa_IR-reza_ibrahim-medium.onnx";
 const VOICE_SHA256: &str = "99f0c31464a2120831ca87d079e10a9a2b3e426cc1ee662d80ff9042df15cd3c";
 const VOICE_CONFIG_SHA256: &str =

@@ -1,7 +1,7 @@
 //! Downloads that the reader asked for. Nothing here starts by itself.
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -59,10 +59,12 @@ fn download(url: &str, part: &Path, progress: &Progress) -> Result<(), String> {
     loop {
         let mut file = fs::OpenOptions::new()
             .create(true)
-            .append(true)
+            .write(true)
+            .truncate(false)
             .open(part)
             .map_err(save_error)?;
-        let start = file.metadata().map_err(save_error)?.len();
+        // Not opened for appending: Windows then refuses to empty the file below.
+        let start = file.seek(SeekFrom::End(0)).map_err(save_error)?;
         progress.done.store(start, Relaxed);
         let answer = agent
             .get(url)
@@ -76,6 +78,7 @@ fn download(url: &str, part: &Path, progress: &Progress) -> Result<(), String> {
                 if answer.status() != 206 {
                     // This server sends everything again from the beginning.
                     file.set_len(0).map_err(save_error)?;
+                    file.rewind().map_err(save_error)?;
                     progress.done.store(0, Relaxed);
                 }
                 let expected = answer
@@ -175,6 +178,33 @@ pub mod tests {
             }
         });
         url
+    }
+
+    #[test]
+    fn a_server_that_ignores_the_range_starts_the_file_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (part, whole) = (dir.path().join("part"), dir.path().join("whole"));
+        fs::write(&whole, "the whole file").unwrap();
+        fs::write(&part, "an old and longer beginning").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let lines = BufReader::new(stream.try_clone().unwrap()).lines();
+            for _ in lines.map_while(|line| line.ok().filter(|line| !line.is_empty())) {}
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nthe whole file")
+                .unwrap();
+        });
+        fetch(
+            &url,
+            &checksum(&whole).unwrap(),
+            &part,
+            &Progress::default(),
+        )
+        .unwrap();
+        server.join().unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"the whole file");
     }
 
     #[test]

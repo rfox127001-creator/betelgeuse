@@ -51,8 +51,15 @@ jobs:
       - name: Run unit and integration tests
         shell: bash
         run: |
-          cargo test --locked
-          cargo test --locked --features built-in-translator
+          set -o pipefail
+          # Errors become annotations, so the reason is visible without opening the log.
+          check() {
+            "$@" 2>&1 | tee test.log && return
+            grep -A3 -E "^error|panicked at|^test .* FAILED" test.log | head -n 40 | sed "s/^/::error::/"
+            return 1
+          }
+          check cargo test --locked
+          check cargo test --locked --features built-in-translator
 
       - name: Download the translation model and translate one sentence
         run: cargo test --release --locked --features built-in-translator downloads_the_model_and_translates -- --ignored
