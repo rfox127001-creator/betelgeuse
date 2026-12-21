@@ -2,10 +2,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::ai_server;
 use crate::epub::{BlockKind, Chapter};
 use crate::glossary::{self, Glossary};
+use crate::live::LivePage;
 use crate::offline_model;
 use crate::titles::{self, Usage};
 
@@ -55,18 +57,32 @@ pub struct TranslatorConfig {
     /// Path of `llama-server`. Empty: use the installed one.
     pub offline_program: String,
     pub improve_in_background: bool,
+    /// Run the offline model on a separate graphics card when it fits there.
+    pub use_graphics_card: bool,
     pub term_style: PersianTermStyle,
     #[serde(deserialize_with = "saved_glossary")]
     pub glossary: String,
+    // Resolved on the worker copy only, independent of edited glossary terms.
+    #[serde(skip)]
+    pub math_book: bool,
+    /// Where finished paragraphs of the page appear before the whole page is ready.
+    #[serde(skip)]
+    pub live: Option<Arc<LivePage>>,
 }
 
 fn saved_glossary<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
     let text = String::deserialize(input)?;
-    Ok(if text == glossary::OLD_DEFAULT {
-        glossary::DEFAULT.to_owned()
-    } else {
-        text
-    })
+    Ok(
+        if text == glossary::OLD_DEFAULT
+            || glossary::DEFAULT
+                .split_once("[math]")
+                .is_some_and(|(previous, _)| text == previous)
+        {
+            glossary::DEFAULT.to_owned()
+        } else {
+            text
+        },
+    )
 }
 
 pub const BUILT_IN: &str = "Built-in translator";
@@ -76,6 +92,19 @@ impl TranslatorConfig {
         self.backend == TranslatorBackend::BuiltIn
             && self.improve_in_background
             && offline_model::check(&self.offline_program, &self.offline_model).is_ok()
+    }
+
+    /// Translation models like Hy-MT take one paragraph and a short request at a time,
+    /// here or on another computer. Their paragraphs can be shown one by one.
+    pub fn by_paragraph(&self) -> bool {
+        match self.backend {
+            TranslatorBackend::OfflineModel => true,
+            TranslatorBackend::OpenAiCompatible => {
+                let model = self.openai_model.to_lowercase();
+                model.contains("hy-mt") || model.contains("hunyuan-mt")
+            }
+            _ => false,
+        }
     }
 
     /// The name saved beside each translation, so a better engine can redo it later.
@@ -118,8 +147,11 @@ impl Default for TranslatorConfig {
             offline_model: String::new(),
             offline_program: String::new(),
             improve_in_background: true,
+            use_graphics_card: true,
             term_style: PersianTermStyle::PersianWithEnglish,
             glossary: glossary::DEFAULT.to_owned(),
+            math_book: false,
+            live: None,
         }
     }
 }
@@ -213,7 +245,162 @@ pub fn translate_or_explain(
     translate_cancellable(cfg, source, explain, None)
 }
 
+// Preserve adjacent operands and operators together, so a model cannot
+// reorder the pieces of "x ∈ A" or translate one of the variables.
+fn math_span(text: &str, named_variable: bool) -> usize {
+    let mut end = 0;
+    let mut strong = false;
+    for token in text.split_whitespace() {
+        let word = token.trim_end_matches(['.', ',', ';', ':', '?', '!']);
+        let letters = word.trim_matches(['(', ')', '[', ']', '{', '}', '|']);
+        let variable = letters.chars().count() == 1 && letters.starts_with(char::is_alphabetic);
+        let operator = word.contains(|c: char| math_symbol(c) || "=+−^_<>".contains(c))
+            || matches!(word, "-" | "/" | "|" | "*" | "©" | "ª" | "¯" | "¡" | "¢");
+        let differential = matches!(word, "dx" | "dy" | "dt" | "dy/dx" | "du" | "dz")
+            || letters.split_once('(').is_some_and(|(f, arg)| {
+                f.len() == 1
+                    && f.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && !arg.is_empty()
+                    && !arg.contains(char::is_whitespace)
+            });
+        let numeric = word.chars().all(|c| c.is_numeric() || "().,".contains(c));
+        if word.is_empty() || !(variable || operator || differential || numeric) {
+            break;
+        }
+        if end > 0 && text[end..].starts_with('\n') {
+            break;
+        }
+        strong |= operator
+            || differential
+            || (variable && (named_variable || !matches!(word, "a" | "I")));
+        end = text.len() - text[end..].trim_start().len() + word.len();
+        if word != token {
+            break;
+        }
+    }
+    if strong {
+        end
+    } else {
+        0
+    }
+}
+
+fn math_symbol(c: char) -> bool {
+    matches!(c,'α'..='ω'|'Α'..='Ω'|'⁰'..='ₜ') || "∈∉∅∪∩⊂⊆∫∑√∞∂≤≥≠⇒⇔∀∃∧∨×±÷²³¹".contains(c)
+}
+
+// A second, outer check is necessary: a backend can retry a sentence without
+// its ZQ marks. Give it only identifiers (which themselves get ZQ marks),
+// never the formula. Restore after polishing and fall back on lost marks.
+fn math_input(line: &str, math: bool) -> (Cow<'_, str>, Vec<String>) {
+    let mut kept = vec![];
+    let mut marked = String::new();
+    let mut rest = line;
+    let mut last = 0;
+    let explicit = line.contains('\u{2066}');
+    if !explicit && !math && !line.contains(math_symbol) {
+        return (Cow::Borrowed(line), kept);
+    }
+    while !rest.is_empty() {
+        let start = line.len() - rest.len();
+        let (value, length) = if let Some((value, tail)) = rest
+            .strip_prefix('\u{2066}')
+            .and_then(|s| s.split_once('\u{2069}'))
+        {
+            (value, rest.len() - tail.len())
+        } else if !math {
+            rest = &rest[rest
+                .find('\u{2066}')
+                .filter(|&i| i > 0)
+                .unwrap_or(rest.len())..];
+            continue;
+        } else {
+            rest = rest.trim_start();
+            if start != line.len() - rest.len() {
+                continue;
+            }
+            let plain = &rest[..rest
+                .find('\u{2066}')
+                .filter(|&i| i > 0)
+                .unwrap_or(rest.len())];
+            let named = line[..start]
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|w| matches!(w.to_ascii_lowercase().as_str(), "let" | "variable"));
+            let length = math_span(plain, named);
+            if length == 0 {
+                rest = &rest[plain.find(char::is_whitespace).unwrap_or(plain.len())..];
+                continue;
+            }
+            (&rest[..length], length)
+        };
+        marked.push_str(&line[last..start]);
+        marked.push_str(&format!("mq{}", kept.len()));
+        kept.push(value.to_owned());
+        last = start + length;
+        rest = &line[last..];
+    }
+    if kept.is_empty() {
+        return (Cow::Borrowed(line), kept);
+    }
+    marked.push_str(&line[last..]);
+    (Cow::Owned(marked), kept)
+}
+
 pub fn translate_cancellable(
+    cfg: &TranslatorConfig,
+    source: &str,
+    explain: bool,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<String, String> {
+    if explain {
+        return translate_input(cfg, source, true, cancelled);
+    }
+    let math = cfg.math_book;
+    if !math && !source.contains(math_symbol) && !source.contains('\u{2066}') {
+        return translate_input(cfg, source, false, cancelled);
+    }
+    let originals = || source.trim().split("\n\n");
+    let blocks: Vec<_> = originals()
+        .map(|s| {
+            math_input(
+                s,
+                math || s.contains(math_symbol) && !s.contains('\u{2066}'),
+            )
+        })
+        .collect();
+    if blocks.iter().all(|(_, k)| k.is_empty()) {
+        return translate_input(cfg, source, false, cancelled);
+    }
+    let input = blocks
+        .iter()
+        .map(|(s, _)| s.as_ref())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if let Some(live) = &cfg.live {
+        live.set_formulas(blocks.iter().map(|(_, kept)| kept.clone()).collect());
+    }
+    let output = translate_input(cfg, &input, false, cancelled)?;
+    if output.trim().is_empty() {
+        return Ok(output);
+    }
+    let mut answer = output.split("\n\n");
+    if answer.clone().count() != blocks.len() {
+        return Ok(source.replace(['\u{2066}', '\u{2069}'], ""));
+    }
+    Ok(blocks
+        .iter()
+        .zip(source.trim().split("\n\n"))
+        .map(|((_, kept), original)| {
+            let part = answer.next().unwrap();
+            crate::libre::restore_marks(part, kept, "mq")
+                .unwrap_or_else(|| original.replace(['\u{2066}', '\u{2069}'], ""))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
+fn translate_input(
     cfg: &TranslatorConfig,
     source: &str,
     explain: bool,
@@ -275,9 +462,22 @@ pub fn translate_cancellable(
             let translated = offline_model::translate(
                 &cfg.offline_program,
                 &cfg.offline_model,
+                cfg.use_graphics_card,
                 text,
                 &glossary,
                 cancelled.unwrap_or(&|| false),
+                cfg.live.as_deref(),
+            )?;
+            Ok(polish_persian_output(&translated))
+        }
+        TranslatorBackend::OpenAiCompatible if !explain && cfg.by_paragraph() => {
+            let translated = offline_model::translate_on_server(
+                text,
+                &glossary,
+                cancelled.unwrap_or(&|| false),
+                cfg.live.as_deref(),
+                (&cfg.openai_base_url, &cfg.openai_model),
+                |messages| openai_chat(cfg, messages),
             )?;
             Ok(polish_persian_output(&translated))
         }
@@ -312,6 +512,7 @@ pub fn translate_chapter(
     cfg: &TranslatorConfig,
     chapter: &Chapter,
     cancelled: impl Fn() -> bool + Sync,
+    background: bool,
 ) -> Result<Option<String>, String> {
     let mut cfg = cfg.clone();
     let page = chapter
@@ -320,16 +521,45 @@ pub fn translate_chapter(
         .map(|b| b.text.as_str())
         .collect::<Vec<_>>()
         .join(" ");
+    cfg.math_book |= page.contains('\u{2066}') || glossary::for_book("[math]", &page, "").is_some();
     if let Some(entries) = glossary::for_book(&cfg.glossary, &page, "") {
         cfg.glossary = entries;
     }
-    // The small model takes eight paragraphs at once; a language model loses lines in long texts.
-    let portion = match cfg.backend {
-        TranslatorBackend::OpenAiCompatible => 2_800,
+    // A display already separates the requests. Only group short paragraphs
+    // in inline-only foreground chapters; speculative work stays interruptible.
+    let batch = cfg.math_book
+        && !background
+        && cfg.backend == TranslatorBackend::BuiltIn
+        && !chapter
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Preformatted);
+    // The small model takes the paragraphs one by one, several at a time, so it gets the
+    // whole chapter and starts where the reader is. A language model loses lines in long texts.
+    let portion = match (cfg.backend, batch) {
+        (_, true) => 160,
+        _ if cfg.by_paragraph() => usize::MAX,
+        (TranslatorBackend::OpenAiCompatible, _) => 2_800,
         _ => 8_000,
     };
-    let result = translate_chapter_with(chapter, portion, &cancelled, |chunk| {
-        translate_cancellable(&cfg, chunk, false, Some(&cancelled))
+    if let Some(live) = &cfg.live {
+        live.set_labels(
+            written_blocks(chapter)
+                .enumerate()
+                .filter(|(_, (_, block))| matches!(block.kind, BlockKind::Heading(_)))
+                .filter_map(|(place, (_, block))| Some((place, titles::label(&block.text)?.0)))
+                .collect(),
+        );
+    }
+    let result = translate_chapter_with(chapter, portion, &cancelled, |places, chunk| {
+        if cancelled() {
+            return Ok(String::new());
+        }
+        if let Some(live) = &cfg.live {
+            live.set_places(places);
+        }
+        let interrupt = (!batch).then_some(&cancelled as &(dyn Fn() -> bool + Sync));
+        translate_cancellable(&cfg, chunk, false, interrupt)
     });
     // Engines stop with an empty text when the reader cancels.
     if cancelled() {
@@ -338,11 +568,22 @@ pub fn translate_chapter(
     result
 }
 
+/// The blocks that have a paragraph in the saved translation, with their place in the chapter.
+pub fn written_blocks(chapter: &Chapter) -> impl Iterator<Item = (usize, &crate::epub::Block)> {
+    chapter
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| !matches!(block.kind, BlockKind::Ornament | BlockKind::Image { .. }))
+}
+
+/// `translate` gets the places of its paragraphs in the finished text, and the paragraphs.
+/// Without a limit for `portion`, code between paragraphs does not divide the work either.
 fn translate_chapter_with(
     chapter: &Chapter,
     portion: usize,
     cancelled: impl Fn() -> bool,
-    mut translate: impl FnMut(&str) -> Result<String, String>,
+    mut translate: impl FnMut(&[usize], &str) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
     let usage = Usage::read(
         chapter
@@ -369,11 +610,14 @@ fn translate_chapter_with(
     let mut labels: Vec<(usize, &str)> = Vec::new();
     let mut translated: Vec<String> = Vec::new();
     let mut open: Vec<&str> = Vec::new();
+    let mut places: Vec<usize> = Vec::new();
     let mut size = 0;
     // Paragraphs travel together: an engine can work on several at once.
-    let mut send = |open: &mut Vec<&str>, translated: &mut Vec<String>| {
-        let done = translate_blocks(open, &mut translate)?;
-        translated.extend(done);
+    let mut send = |open: &mut Vec<&str>, places: &mut Vec<usize>, out: &mut Vec<String>| {
+        let done = translate_blocks(open, places, &mut translate)?;
+        for (place, text) in places.drain(..).zip(done) {
+            out[place] = text;
+        }
         open.clear();
         Ok::<(), String>(())
     };
@@ -384,27 +628,31 @@ fn translate_chapter_with(
         match block.kind {
             BlockKind::Ornament | BlockKind::Image { .. } => continue,
             BlockKind::Preformatted => {
-                send(&mut open, &mut translated)?;
-                size = 0;
+                if portion != usize::MAX {
+                    send(&mut open, &mut places, &mut translated)?;
+                    size = 0;
+                }
                 translated.push(block.text.clone());
                 continue;
             }
             _ => {}
         }
         if !open.is_empty() && size + text.len() > portion {
-            send(&mut open, &mut translated)?;
+            send(&mut open, &mut places, &mut translated)?;
             size = 0;
         }
         if let Some(label) = label {
-            labels.push((translated.len() + open.len(), label));
+            labels.push((translated.len(), label));
         }
         size += text.len();
         open.push(text);
+        places.push(translated.len());
+        translated.push(String::new());
     }
     if cancelled() {
         return Ok(None);
     }
-    send(&mut open, &mut translated)?;
+    send(&mut open, &mut places, &mut translated)?;
     for (index, label) in labels {
         translated[index] = format!("{label} {}", translated[index]);
     }
@@ -415,10 +663,11 @@ fn translate_chapter_with(
 /// so an answer with another number of paragraphs is asked for again block by block.
 fn translate_blocks(
     blocks: &[&str],
-    translate: &mut impl FnMut(&str) -> Result<String, String>,
+    places: &[usize],
+    translate: &mut impl FnMut(&[usize], &str) -> Result<String, String>,
 ) -> Result<Vec<String>, String> {
     if blocks.len() > 1 {
-        let answer = translate(&blocks.join("\n\n"))?;
+        let answer = translate(places, &blocks.join("\n\n"))?;
         let texts: Vec<String> = answer
             .split("\n\n")
             .map(|text| text.trim().to_owned())
@@ -434,10 +683,10 @@ fn translate_blocks(
         }
     }
     let mut out = Vec::new();
-    for block in blocks {
+    for (block, place) in blocks.iter().zip(places) {
         let mut lines = Vec::new();
         for chunk in chapter_chunks(block, 2_800) {
-            let answer = translate(chunk)?;
+            let answer = translate(&[*place], chunk)?;
             if answer.trim().is_empty() {
                 return Err("The translation service returned empty text.".to_owned());
             }
@@ -498,8 +747,39 @@ mod tests {
             cfg.offline_model = env("LIVE_GGUF");
             cfg.offline_program = env("LIVE_LLAMA");
         }
+        if !env("LIVE_AI").is_empty() {
+            cfg.backend = TranslatorBackend::OpenAiCompatible;
+            cfg.openai_base_url = env("LIVE_AI");
+            cfg.openai_model = env("LIVE_MODEL");
+        }
+        let shown = crate::live::Live::default();
+        let page = shown.begin(crate::live::Job::Page(1), "book", 1, &Default::default());
+        shown.set_reading(1, env("LIVE_READING").parse().unwrap_or(0));
+        cfg.live = Some(page.clone());
         let started = std::time::Instant::now();
-        let text = translate_chapter(&cfg, chapter, || false).unwrap().unwrap();
+        let text = std::thread::scope(|scope| {
+            let work = scope.spawn(|| translate_chapter(&cfg, chapter, || false, false));
+            let mut seen = 0;
+            while !work.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let ready = page.paragraphs();
+                if ready.len() > seen {
+                    seen = ready.len();
+                    let places: Vec<_> = ready.keys().collect();
+                    println!("{:?}: {seen} ready {places:?}", started.elapsed());
+                }
+            }
+            work.join().unwrap()
+        })
+        .unwrap()
+        .unwrap();
+        // What was shown early is what is saved.
+        let saved: Vec<_> = chapter.translations(&text).unwrap();
+        for (place, (block, _)) in written_blocks(chapter).enumerate() {
+            if let (Some(early), Some(saved)) = (page.paragraphs().get(&place), saved[block]) {
+                assert_eq!(early, saved);
+            }
+        }
         println!(
             "{} blocks, {:?}, matched: {}",
             chapter.blocks.len(),
@@ -511,10 +791,49 @@ mod tests {
     }
 
     #[test]
+    fn translation_models_on_a_server_work_by_paragraph() {
+        let mut cfg = TranslatorConfig {
+            backend: TranslatorBackend::OpenAiCompatible,
+            openai_model: "tencent/Hy-MT2-30B-A3B-Q8_0.gguf".into(),
+            ..Default::default()
+        };
+        assert!(cfg.by_paragraph());
+        cfg.openai_model = "gemma-4-12b".into();
+        assert!(!cfg.by_paragraph());
+        cfg.backend = TranslatorBackend::OfflineModel;
+        assert!(cfg.by_paragraph());
+    }
+
+    #[test]
+    fn formula_survives_unmarked_retries() {
+        let (text, kept) = math_input("Use \u{2066}∫x² dx\u{2069} here.", true);
+        assert_eq!(text, "Use mq0 here.");
+        let (marked, words) = crate::libre::protect(&text, &Glossary::default());
+        assert_eq!(marked, "Use ZQ0 here.");
+        let translated = crate::libre::restore("از ZQ0", &words).unwrap();
+        assert_eq!(
+            crate::libre::restore_marks(&translated, &kept, "mq").unwrap(),
+            "از ∫x² dx"
+        );
+        assert!(crate::libre::restore_marks("mq0 mq0", &kept, "mq").is_none());
+        let (text, kept) = math_input("Given x ∈ B.", true);
+        assert_eq!(kept, ["x ∈ B"]);
+        assert_eq!(math_input("Assume a = b + 2.", true).1, ["a = b + 2"]);
+        assert_eq!(
+            math_input("Let a approach \u{2066}x²\u{2069}, where y varies.", true).1,
+            ["a", "x²", "y"]
+        );
+        assert_eq!(
+            crate::libre::restore_marks(&text, &kept, "mq").unwrap(),
+            "Given x ∈ B."
+        );
+    }
+
+    #[test]
     fn paragraphs_travel_together_and_keep_their_blocks() {
         let blocks = ["One.", "Two.", "Three."];
         let mut calls = 0;
-        let good = translate_blocks(&blocks, &mut |text| {
+        let good = translate_blocks(&blocks, &[0, 1, 2], &mut |_, text| {
             calls += 1;
             Ok(text.replace('.', "!"))
         });
@@ -524,7 +843,7 @@ mod tests {
         );
         // An answer that joins two paragraphs must not move the others.
         let mut calls = 0;
-        let repaired = translate_blocks(&blocks, &mut |text| {
+        let repaired = translate_blocks(&blocks, &[0, 1, 2], &mut |_, text| {
             calls += 1;
             Ok(if calls == 1 { "One Two\n\nThree" } else { text }.to_owned())
         });
@@ -605,7 +924,7 @@ mod tests {
             &chapter,
             2_800,
             || false,
-            |chunk| {
+            |_, chunk| {
                 calls.push(chunk.to_owned());
                 Ok(if chunk == "Before" {
                     "پیش از کد"
@@ -619,12 +938,25 @@ mod tests {
         assert_eq!(calls, ["Before", "After"]);
         assert_eq!(output, Some(format!("پیش از کد\n\n{code}\n\nپس از کد")));
 
+        // Without a limit both paragraphs travel together, around the code.
+        let output = translate_chapter_with(
+            &chapter,
+            usize::MAX,
+            || false,
+            |places, chunk| {
+                assert_eq!((places, chunk), (&[0, 2][..], "Before\n\nAfter"));
+                Ok("پیش از کد\n\nپس از کد".into())
+            },
+        )
+        .unwrap();
+        assert_eq!(output, Some(format!("پیش از کد\n\n{code}\n\nپس از کد")));
+
         let cancelled = Cell::new(false);
         let output = translate_chapter_with(
             &chapter,
             2_800,
             || cancelled.get(),
-            |chunk| {
+            |_, chunk| {
                 assert_eq!(chunk, "Before");
                 cancelled.set(true);
                 Ok("پیش از کد".into())
@@ -638,7 +970,7 @@ mod tests {
             .blocks
             .retain(|block| block.kind == BlockKind::Ornament);
         assert_eq!(
-            translate_chapter_with(&ornament_only, 2_800, || false, |_| unreachable!()).unwrap(),
+            translate_chapter_with(&ornament_only, 2_800, || false, |_, _| unreachable!()).unwrap(),
             None
         );
     }
@@ -663,7 +995,7 @@ mod tests {
             word_count: 0,
             words_before: 0,
         };
-        let output = translate_chapter_with(&chapter, 2_800, || false, |text| Ok(text.into()));
+        let output = translate_chapter_with(&chapter, 2_800, || false, |_, text| Ok(text.into()));
         assert_eq!(
             output.unwrap().unwrap(),
             "Our systems like nice things.\n\nNice Things\n\nفصل 4. Systems have nice things\n\nGraydon Hoare"

@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 
 use crate::glossary::Glossary;
 
-pub const MISSING: &str = "The English-Persian model files were not found in translation/en_fa or the LibreTranslate model folder.";
+pub const MISSING: &str =
+    "The English-Persian model files are not installed yet, so get them in AI Setup.";
 
 /// A folder that holds `model/model.bin` and `sentencepiece.model`.
 fn is_model(folder: &Path) -> bool {
@@ -13,6 +14,10 @@ fn is_model(folder: &Path) -> bool {
 
 /// Looks in Betelgeuse's own folder first, then uses the files LibreTranslate downloaded.
 pub fn find_model() -> Option<PathBuf> {
+    let own = crate::model_files::folder().join("en_fa");
+    if is_model(&own) {
+        return Some(own);
+    }
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
@@ -24,8 +29,14 @@ fn find_model_in(data: &Path) -> Option<PathBuf> {
     if is_model(&own) {
         return Some(own);
     }
-    let mut found: Vec<PathBuf> = std::fs::read_dir(data.join("argos-translate/packages"))
-        .ok()?
+    libre_models(data).pop()
+}
+
+fn libre_models(data: &Path) -> Vec<PathBuf> {
+    let Ok(folder) = std::fs::read_dir(data.join("argos-translate/packages")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = folder
         .flatten()
         .filter(|entry| {
             let name = entry.file_name().to_string_lossy().replace('-', "_");
@@ -35,7 +46,18 @@ fn find_model_in(data: &Path) -> Option<PathBuf> {
         .filter(|path| is_model(path))
         .collect();
     found.sort();
-    found.pop()
+    found
+}
+
+/// Does LibreTranslate on this computer already have its English-Persian model?
+pub fn libre_has_model() -> bool {
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).join(".local/share"));
+    data.into_iter()
+        .chain(home)
+        .any(|data| !libre_models(&data).is_empty())
 }
 
 const SHORT_FORMS: &[&str] = &[

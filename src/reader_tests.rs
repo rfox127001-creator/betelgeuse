@@ -957,10 +957,11 @@ fn spread_preview() {
     let path = PathBuf::from(std::env::var_os("READER_BOOK").unwrap());
     let page: usize = std::env::var("READER_PAGE").unwrap().parse().unwrap();
     let ctx = egui::Context::default();
+    let temp = tempfile::tempdir().unwrap();
     let mut app = SmartPdfReaderApp::with_state(
         &ctx,
         AppState::default(),
-        "target/preview-state.json".into(),
+        temp.path().join("preview-state.json"),
     );
     let tab = &mut app.tabs[0];
     tab.current_book = Some(path.clone());
@@ -1002,8 +1003,9 @@ fn spread_preview() {
             .clone();
     } else {
         tab.page_count = page;
-        tab.page_text = extract_page_text(&path, page).unwrap();
-        tab.word_cache.insert(page, extract_page_words(&path, page));
+        let words = extract_page_words(&path, page);
+        tab.page_text = pdf_engine::reading_text(extract_page_text(&path, page).unwrap(), &words);
+        tab.word_cache.insert(page, words);
         let raw = render_pdf_page_raw(&path, page, 960, false, false).unwrap();
         tab.page_aspects
             .insert(page, raw.height as f32 / raw.width as f32);
@@ -1017,6 +1019,39 @@ fn spread_preview() {
     }
     if let Ok(scroll) = std::env::var("READER_SCROLL") {
         book.epub_scroll = scroll.parse().unwrap();
+    }
+    let expect_scan = std::env::var_os("READER_OCR").is_some();
+    if expect_scan {
+        assert!(app.page_is_scanned());
+        let tool = app.ocr_tool.clone().expect("Tesseract is not installed");
+        let text = crate::ocr::recognize(&path, page, crate::ocr::OcrEngine::Tesseract(tool))
+            .expect("Tesseract could not read the test page");
+        println!("OCR recognized {} words", text.split_whitespace().count());
+        app.apply_ocr(path.clone(), page, Ok(text.clone()));
+        assert!(!app.page_is_scanned());
+        assert_eq!(app.cached_ocr_text(), Some(text.as_str()));
+        let config = TranslatorConfig {
+            backend: TranslatorBackend::BuiltIn,
+            ..Default::default()
+        };
+        let output = translate_page(
+            &config,
+            &path,
+            None,
+            Some(&text),
+            page,
+            &AtomicBool::new(false),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(output.chars().any(crate::persian_bidi::is_persian_arabic));
+        app.state
+            .books
+            .get_mut(path.to_string_lossy().as_ref())
+            .unwrap()
+            .translations
+            .insert(page, output);
     }
     let palette = app.current_eye_profile().tone.palette();
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 1200.0));
@@ -1033,6 +1068,13 @@ fn spread_preview() {
     );
     if let Some(figures) = &app.tabs[0].pdf_figures {
         eprintln!("PDF strips {:?}", figures.strips);
+    }
+    if expect_scan {
+        let figures = app.tabs[0].pdf_figures.as_ref().unwrap();
+        assert_eq!(
+            figures.strips,
+            [(0, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)))]
+        );
     }
     // Software rasterizer for a single frame. Sample egui's font atlas and page textures.
     let mut textures = HashMap::new();

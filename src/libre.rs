@@ -324,12 +324,16 @@ pub(crate) fn protect(text: &str, glossary: &Glossary) -> (String, Vec<String>) 
 
 /// Puts the kept words back. `None` means LibreTranslate lost or repeated one.
 pub(crate) fn restore(text: &str, kept: &[String]) -> Option<String> {
+    restore_marks(text, kept, "ZQ")
+}
+
+pub(crate) fn restore_marks(text: &str, kept: &[String], prefix: &str) -> Option<String> {
     let mut seen = vec![0_usize; kept.len()];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find("ZQ") {
+    while let Some(at) = rest.find(prefix) {
         out.push_str(&rest[..at]);
-        rest = &rest[at + 2..];
+        rest = &rest[at + prefix.len()..];
         let (mut index, mut used) = (0_usize, 0);
         for c in rest.chars() {
             let digit = c
@@ -471,6 +475,8 @@ fn program() -> Option<PathBuf> {
     })
 }
 
+const NO_MODEL: &str = "LibreTranslate has no Persian model yet and would download it now. To allow that, run `libretranslate --load-only en,fa` yourself once, or choose Built-in in AI Setup.";
+
 /// Starts the installed LibreTranslate when the address is this computer.
 fn start(base: &str) -> Result<(), String> {
     const ADVICE: &str =
@@ -492,6 +498,10 @@ fn start(base: &str) -> Result<(), String> {
         .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
     if !running {
         let program = program().ok_or(ADVICE)?;
+        // Without its model LibreTranslate would start a large download unasked.
+        if std::env::var_os("ARGOS_PACKAGES_DIR").is_none() && !crate::built_in::libre_has_model() {
+            return Err(NO_MODEL.into());
+        }
         let child = crate::process::command(program)
             .args([
                 "--host",
@@ -526,7 +536,7 @@ fn start(base: &str) -> Result<(), String> {
         drop(slot);
         std::thread::sleep(Duration::from_millis(500));
     }
-    Err("LibreTranslate is still starting. The first time it downloads its Persian model, so try again in a few minutes.".to_owned())
+    Err("LibreTranslate is still starting, so try again in a minute.".to_owned())
 }
 
 /// Stops only the copy that this program started.
@@ -725,6 +735,12 @@ The container is restarted.";
         }
         if std::env::var_os("LIVE_BUILT_IN").is_some() {
             cfg.backend = TranslatorBackend::BuiltIn;
+        }
+        if std::env::var_os("LIVE_MATH").is_some() {
+            cfg.math_book = true;
+            if let Some(entries) = crate::glossary::for_book(&cfg.glossary, "Mathematics", "") {
+                cfg.glossary = entries;
+            }
         }
         // LIVE_GGUF=model.gguf, and LIVE_LLAMA=llama-server when it is not installed.
         if let Ok(model) = std::env::var("LIVE_GGUF") {

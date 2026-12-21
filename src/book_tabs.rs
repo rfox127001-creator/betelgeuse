@@ -63,14 +63,25 @@ pub(super) struct BookTab {
     pub(super) pending_search_jump: Option<usize>,
     pub(super) bilingual_split: bool,
     pub(super) pdf_figures: Option<bilingual::PdfFigures>,
+    pub(super) persian_anchor: Option<bilingual::PersianAnchor>,
     pub(super) bilingual_fraction: f32,
     pub(super) dictionary_meaning: String,
     pub(super) ocr_consent_page: Option<usize>,
 }
 
 impl BookTab {
+    pub(super) fn ready_pdf_text(&self, page: usize) -> Option<&str> {
+        (self.epub.is_none()
+            && self.page_text_for_page == page
+            && self.extracted_text_ready
+            && self.word_cache.contains_key(&page))
+        .then_some(&self.page_text)
+        .map(String::as_str)
+    }
+
     pub(super) fn apply_page_text(&mut self, text: String) {
         self.extracted_text_ready = true;
+        self.pdf_figures = None;
         if self.selected_text.is_empty()
             && (self.selection_text.is_empty() || self.selection_text == self.page_text)
         {
@@ -149,6 +160,7 @@ impl BookTab {
             pending_search_jump: None,
             bilingual_split: false,
             pdf_figures: None,
+            persian_anchor: None,
             bilingual_fraction: 0.5,
             dictionary_meaning: String::new(),
             ocr_consent_page: None,

@@ -39,15 +39,27 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      # CTranslate2 is linked with the static C runtime, so Rust must use the same one.
+      - name: Use the static C runtime on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Run unit and integration tests
-        run: cargo test --locked
+        shell: bash
+        run: |
+          cargo test --locked
+          cargo test --locked --features built-in-translator
+
+      - name: Download the translation model and translate one sentence
+        run: cargo test --release --locked --features built-in-translator downloads_the_model_and_translates -- --ignored
 
       - name: Install the Persian voice and speak one sentence
         if: runner.os != 'macOS'
         run: cargo test --locked installs_the_persian_voice_and_speaks -- --ignored
 
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features built-in-translator

@@ -7,6 +7,7 @@ mod book_tabs;
 mod bookshelf;
 mod built_in;
 mod dictionary;
+mod download;
 mod epub;
 mod epub_view;
 mod eye_care;
@@ -14,6 +15,8 @@ mod glossary;
 mod highlights;
 mod inspect;
 mod libre;
+mod live;
+mod model_files;
 mod ocr;
 mod offline_model;
 mod pdf_engine;
@@ -49,6 +52,7 @@ use eye_care::{
     apply_egui_theme, apply_eye_care_buffer, display_palette, local_hour, EyeCareProfile, EyeTone,
     PresetChoice, Sharpness, ThemePalette, SENSITIVE_PRESETS,
 };
+use live::Job;
 use pdf_engine::{
     extract_page_text, extract_page_words, extract_toc, inspect_pdf, render_pdf_page_raw,
     render_pdf_thumbnail, search_pdf_pages, CropBounds, PdfMetadata, RawRenderedPage, TocEntry,
@@ -169,6 +173,7 @@ impl BookTab {
             .and_then(std::path::Path::file_name)
             .and_then(|name| name.to_str())
             .unwrap_or_default();
+        cfg.math_book = glossary::for_book("[math]", &self.title, filename).is_some();
         if let Some(entries) = glossary::for_book(&cfg.glossary, &self.title, filename) {
             cfg.glossary = entries;
         }
@@ -180,7 +185,7 @@ fn translate_page(
     cfg: &TranslatorConfig,
     path: &std::path::Path,
     epub: Option<&EpubBook>,
-    ocr: Option<&String>,
+    pdf_text: Option<&str>,
     page: usize,
     cancelled: &AtomicBool,
     background: bool,
@@ -188,13 +193,23 @@ fn translate_page(
     let stopped = || cancelled.load(Ordering::Relaxed);
     if let Some(book) = epub {
         return match book.chapter(page) {
-            Some(chapter) => translate_chapter(cfg, chapter, stopped),
+            Some(chapter) => translate_chapter(cfg, chapter, stopped, background),
             None => Ok(None),
         };
     }
-    let text = match ocr {
-        Some(text) => text.clone(),
-        None => extract_page_text(path, page)?,
+    let text = match pdf_text {
+        Some(text) => std::borrow::Cow::Borrowed(text),
+        None => {
+            let original = extract_page_text(path, page)?;
+            if stopped() {
+                return Ok(None);
+            }
+            std::borrow::Cow::Owned(if !background && !original.is_empty() {
+                pdf_engine::reading_text(original, &extract_page_words(path, page))
+            } else {
+                original
+            })
+        }
     };
     if text.trim().is_empty() || stopped() {
         return Ok(None);
@@ -256,7 +271,7 @@ struct SmartPdfReaderApp {
     read_aloud: tts::ReadAloud,
     listening: Option<tts::Listening>,
     translation_failed: bool,
-    installing_voice: bool,
+    installing_voice: Option<Arc<download::Progress>>,
     ask_for_voice: bool,
     persian_voice: Option<bool>,
     ocr_tool: Option<PathBuf>,
@@ -280,6 +295,7 @@ struct SmartPdfReaderApp {
     translation_queue: Option<TranslationQueue>,
     prepare_pages: Vec<usize>,
     preparing: Option<Arc<AtomicBool>>,
+    live: live::Live,
     preparation_thread: Option<std::thread::ThreadId>,
     ai_setup: ai_setup::AiSetup,
     status_msg: String,
@@ -378,7 +394,7 @@ impl SmartPdfReaderApp {
             read_aloud: tts::ReadAloud::default(),
             listening: None,
             translation_failed: false,
-            installing_voice: false,
+            installing_voice: None,
             ask_for_voice: false,
             persian_voice: None,
             ocr_tool: tts::find_tool("tesseract"),
@@ -397,6 +413,7 @@ impl SmartPdfReaderApp {
             translation_queue: None,
             prepare_pages: Vec::new(),
             preparing: None,
+            live: live::Live::default(),
             preparation_thread: None,
             ai_setup: ai_setup::AiSetup::default(),
             status_msg: String::new(),
@@ -1038,6 +1055,7 @@ impl SmartPdfReaderApp {
     }
 
     fn stop_preparing(&mut self) {
+        self.live.end(Job::Background, None);
         self.prepare_pages.clear();
         if let Some(cancel) = &self.preparing {
             cancel.store(true, Ordering::Relaxed);
@@ -1085,8 +1103,18 @@ impl SmartPdfReaderApp {
             return;
         }
         cfg.backend = backend;
+        if backend == TranslatorBackend::OfflineModel {
+            cfg.live = Some(
+                self.live
+                    .begin(Job::Background, &path.to_string_lossy(), page, ctx),
+            );
+        }
         let previous = book.translations.get(&page).cloned();
-        let ocr = book.ocr_pages.get(&page).cloned();
+        let pdf_text = book
+            .ocr_pages
+            .get(&page)
+            .cloned()
+            .or_else(|| tab.ready_pdf_text(page).map(str::to_owned));
         let epub = tab.epub.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.preparing = Some(cancelled.clone());
@@ -1096,7 +1124,7 @@ impl SmartPdfReaderApp {
                 &cfg,
                 &path,
                 epub.as_deref(),
-                ocr.as_ref(),
+                pdf_text.as_deref(),
                 page,
                 &cancelled,
                 true,
@@ -1122,6 +1150,7 @@ impl SmartPdfReaderApp {
         result: Result<Option<String>, String>,
     ) {
         self.preparation_thread = None;
+        self.live.end(Job::Background, Some(page));
         // Keep the worker slot until even a cancelled job has finished.
         let Some(cancelled) = self.preparing.take() else {
             return;
@@ -1227,13 +1256,21 @@ impl SmartPdfReaderApp {
         } else {
             "Translating to Persian…".to_string()
         };
-        let cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
+        let mut cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
+        if target.cache_page && cfg.by_paragraph() {
+            let book = target.path.to_string_lossy();
+            cfg.live =
+                Some(
+                    self.live
+                        .begin(Job::Page(target.document_id), &book, target.page, ctx),
+                );
+        }
         let tx = self.bg_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let res =
                 if let Some(chapter) = epub.as_ref().and_then(|book| book.chapter(target.page)) {
-                    translate_chapter(&cfg, chapter, || false).and_then(|output| {
+                    translate_chapter(&cfg, chapter, || false, false).and_then(|output| {
                         output.ok_or_else(|| "No translatable chapter content.".to_owned())
                     })
                 } else {
@@ -1271,6 +1308,9 @@ impl SmartPdfReaderApp {
             return;
         }
         let ocr_pages = book.ocr_pages.clone();
+        let tab = &self.tabs[self.active_tab];
+        let shown_page = tab.page;
+        let shown_text = tab.ready_pdf_text(shown_page).map(str::to_owned);
         self.prepare_from(pages[0]);
         if !self.prepare_pages.is_empty() && pages.len() > 1 {
             self.prepare_pages.clone_from(&pages);
@@ -1288,19 +1328,31 @@ impl SmartPdfReaderApp {
             pending_saves: 0,
             finished: None,
         });
-        let cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
+        let mut cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
         let tx = self.bg_tx.clone();
+        let live = self.live.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             translation_queue::run(
                 pages,
                 &cancelled,
                 |page| {
+                    if cfg.by_paragraph() {
+                        cfg.live =
+                            Some(live.begin(Job::Queue, &path.to_string_lossy(), page, &ctx));
+                    }
                     translate_page(
                         &cfg,
                         &path,
                         epub.as_deref(),
-                        ocr_pages.get(&page),
+                        ocr_pages
+                            .get(&page)
+                            .map(String::as_str)
+                            .or(if page == shown_page {
+                                shown_text.as_deref()
+                            } else {
+                                None
+                            }),
                         page,
                         &cancelled,
                         false,
@@ -1320,6 +1372,7 @@ impl SmartPdfReaderApp {
         };
         match update {
             QueueUpdate::Page(page, result) => {
+                self.live.end(Job::Queue, Some(page));
                 queue.done += 1;
                 if let Some(output) = result {
                     let book = self.state.books.entry(queue.key.clone()).or_default();
@@ -1345,7 +1398,10 @@ impl SmartPdfReaderApp {
                 }
             }
             QueueUpdate::Failed(_) => queue.done += 1,
-            QueueUpdate::Finished { cancelled, error } => queue.finished = Some((cancelled, error)),
+            QueueUpdate::Finished { cancelled, error } => {
+                self.live.end(Job::Queue, None);
+                queue.finished = Some((cancelled, error));
+            }
         }
     }
 
@@ -1498,7 +1554,14 @@ impl SmartPdfReaderApp {
                             .as_ref()
                             .and_then(|path| self.state.books.get(path.to_string_lossy().as_ref()))
                             .and_then(|book| book.ocr_pages.get(&page));
-                        tab.apply_page_text(ocr.cloned().unwrap_or(text));
+                        let text = if let Some(saved) = ocr {
+                            saved.clone()
+                        } else if let Some(words) = tab.word_cache.get(&page) {
+                            pdf_engine::reading_text(text, words)
+                        } else {
+                            text
+                        };
+                        tab.apply_page_text(text);
                     }
                 }
                 BgEvent::PageWordsReady {
@@ -1509,6 +1572,19 @@ impl SmartPdfReaderApp {
                     if let Some(index) = self.book_index(document_id) {
                         let tab = &mut self.tabs[index];
                         tab.in_flight_words.remove(&page);
+                        if tab.page == page
+                            && tab.extracted_text_ready
+                            && !words.is_empty()
+                            && !tab
+                                .current_book
+                                .as_ref()
+                                .and_then(|p| self.state.books.get(p.to_string_lossy().as_ref()))
+                                .is_some_and(|b| b.ocr_pages.contains_key(&page))
+                        {
+                            if let Some(text) = pdf_engine::reordered_text(&tab.page_text, &words) {
+                                tab.apply_page_text(text);
+                            }
+                        }
                         tab.word_cache.insert(page, words);
                         tab.tex_cache.retain(|&(p, _, _), _| p != page);
                     }
@@ -1640,6 +1716,10 @@ impl SmartPdfReaderApp {
 
     fn apply_translation(&mut self, target: TranslationTarget, result: Result<String, String>) {
         let index = self.book_index(target.document_id);
+        if target.cache_page {
+            self.live
+                .end(Job::Page(target.document_id), Some(target.page));
+        }
         if let Some(index) = index {
             self.tabs[index].translating = false;
         }
@@ -3294,7 +3374,7 @@ fn install_ui_and_persian_fonts(ctx: &egui::Context) {
         egui::FontData::from_static(include_bytes!("../assets/fonts/Vazirmatn-Regular.ttf")),
     );
     let mut code_fonts = fonts.families[&egui::FontFamily::Monospace].clone();
-    code_fonts.push("Vazirmatn".to_owned());
+    code_fonts.extend(["NotoSans".to_owned(), "Vazirmatn".to_owned()]);
     fonts
         .families
         .insert(epub_view::code_font_family(), code_fonts);

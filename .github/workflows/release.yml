@@ -56,14 +56,23 @@ jobs:
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
+      # CTranslate2 is linked with the static C runtime, so Rust must use the same one.
+      - name: Use the static C runtime on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
       - name: Run tests before releasing
-        run: cargo test --locked
+        shell: bash
+        run: |
+          cargo test --locked --features built-in-translator
+          cargo test --release --locked --features built-in-translator downloads_the_model_and_translates -- --ignored
 
       - name: Build optimized release binary
-        run: cargo build --release --locked
+        run: cargo build --release --locked --features built-in-translator
 
       - name: Package Unix release archive
         if: runner.os != 'Windows'

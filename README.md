@@ -65,24 +65,30 @@ Extract `betelgeuse-linux-x86_64.tar.gz` and run `./install.sh` inside the folde
 
 ## Set Up Translation
 
+Betelgeuse never downloads anything by itself. The translation model and the Persian voice each have a button that shows the size first. You can stop either download and continue it later, or never use it.
+
 Open **Study → AI Setup** (in a narrow window, Study is in the **Tools** menu).
 
 1. **An AI on this computer:** start Ollama or LM Studio and press **Find AI on this computer**.
-2. **An AI on your home network:** open **Address, key and model**, type the address, such as `http://server-name:8080`, then press **Load Models**.
+2. **An AI on your home network:** open **Address, key and model**, type the address, such as `http://server-name:8080`, then press **Load Models**. A translation model such as Hy-MT works paragraph by paragraph there too.
 3. **An internet service:** choose it from the list and enter your API key. The page text is sent to that service, and the service can charge for it.
 4. **LibreTranslate:** install it once with `pip install libretranslate`.
-5. **Built-in:** get a quick Persian translation without starting a server. This needs a build with the `built-in-translator` feature and the English–Persian model files in `translation/en_fa` in the reader’s data folder or in LibreTranslate’s model folder.
+5. **Built-in:** translates inside Betelgeuse, with nothing to install or start. A new installation begins with this choice.
+   - It needs its English–Persian model once. Press **Download the model** (124 MB). A stopped or lost download continues where it was.
+   - Without internet, download [the model package](https://argos-net.com/v1/translate-en_fa-1_5.argosmodel) on another computer, bring it on a memory stick, and press **Choose a downloaded file**. If LibreTranslate already has the model, Betelgeuse uses that copy.
    - For better Persian, choose a model file and `llama-server` as described below. The background checkbox is on by default. When both files are ready, Betelgeuse prepares quick translations of the current page and the next two, then improves them with the small model. This also works for EPUB chapters.
    - Changing pages or closing the book stops background work after the paragraphs already in progress. Only saved built-in translations are upgraded. Selected text is separate.
 6. **A small AI model without internet:** choose **Small AI model (offline, from a file)**.
-   - Choose a translation model in the GGUF format that knows English and Persian, for example Hy-MT3-1.8B. Models are not part of Betelgeuse and have their own licenses.
-   - Download [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) for your system, unpack it, and choose the file `llama-server`. If it is already in your `PATH`, Betelgeuse finds it.
-   - The model translates up to three paragraphs at once at low priority on the CPU. It uses half the logical CPUs, with at least one thread. No graphics card is needed.
+   - You need a translation model in the GGUF format that knows English and Persian, for example Hy-MT3-1.8B. Models are not part of Betelgeuse and have their own licenses. Betelgeuse lists the Hy-MT files it finds in `models`, `Downloads` and the folders of Hugging Face, LM Studio and Unsloth; press one to choose it. For another file, press **Choose model…**.
+   - Download [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) for your system, unpack it, and choose the file `llama-server`. If it is in your `PATH`, Betelgeuse uses it. If it is only in `Downloads` or `llama.cpp` in your home folder, Betelgeuse shows where it is, and you decide with **Use it**.
+   - Each paragraph appears as soon as it is ready. The work starts with the paragraph at the top of your screen and follows you when you scroll. Paragraphs that are ready stay in memory until you close Betelgeuse, so turning pages does not lose them.
+   - No graphics card is needed. The model works at low priority and uses half the logical CPUs. If you have a separate graphics card with room for the whole model, Betelgeuse uses it, and returns to the CPU if the card fails. You can turn this off.
+   - A smaller file is faster but less exact. In our test with 16 paragraphs, two AI judges gave the 1.9 GB file about 7.1 of 10, the 1.5 GB file 6.9 and the 1.1 GB file 6.6.
    - A 2 GB model needs about 2 GB of free memory. It closes 5 minutes after the last page.
 
 You can read books without setting up translation. The built-in translator and the small offline model check new translations for missing numbers, code and sentences, unexpected characters and repeated text. The built-in translator retries only the affected sentence if a check fails or a protected word disappears. The small model tries a passage once more if a check fails or it misses at least two glossary terms. It keeps the better result. These checks leave saved pages alone.
 
-In **AI Setup → Glossary**, enter one translation per line, such as `container = کانتینر`. Entries before the first section apply to every book. Put `[rust]` or `[linux]` on its own line to start a section for that topic. Betelgeuse looks for a topic in the title, then the filename, then the page or chapter. For example, the word `Cargo` can identify a Rust page. If you edited your glossary, your entries stay as you saved them.
+In **AI Setup → Glossary**, enter one translation per line, such as `container = کانتینر`. Entries before the first section apply to every book. Use `[rust]`, `[linux]`, or `[math]` to group terms by topic. Betelgeuse looks for a topic in the title, then the filename, then the page or chapter. For example, `Calculus` selects the maths terms, including `derivative = مشتق`. If you edited your glossary, your entries stay as you saved them.
 
 Press **Test Translation** to check your choice. The API key is stored in Betelgeuse's settings file on your computer and is left out of backups.
 
@@ -96,7 +102,13 @@ In an EPUB, scroll over either side. Each heading, paragraph, list item, quote, 
 
 The reader loads visible PNG and JPEG pictures from the book, including those inside SVG wrappers. Pictures shrink to fit. Missing or unsupported pictures show their alternative text. Captions stay in reading order. Older translations open as plain text if the paragraph breaks or code do not match the chapter.
 
-For a PDF with selectable text, the Persian side follows the current page. The reader looks for drawings and photos between lines of text and near figure captions. It keeps a full-width slice or the whole page when the layout looks complicated. Pictures can include nearby text or be missed. If paragraph counts differ, the pictures appear above the translation. PDF columns and unmatched older translations scroll independently.
+EPUBs show common formulas as text, for example `x²`, `xₙ`, and `dy/dx`. Long or multi-line formulas get their own left-to-right block. Recognized formulas are kept out of the translation engine. If it loses their place, the reader keeps the source text instead of showing a changed formula.
+
+For a PDF with selectable text, the Persian side follows the current page. On pages with clear gutters and running text on both sides, the reader translates one column at a time. Spanning headings and figures separate the groups of columns. On other pages, it keeps Poppler’s text. Search and highlight positions do not move, and saved translations are not rewritten.
+
+The PDF reader looks for drawings and photos near figure captions and in gaps between lines. It keeps a column-width slice where the layout is clear, or a wider slice where needed. In a recognized maths book, it also shows isolated equations as page images because PDF text extraction can flatten them. Unusual layouts can still include nearby text or miss material. If paragraph counts differ, pictures appear above the translation. The two PDF panes scroll independently.
+
+For a scanned PDF, use **Run OCR**, then translate the recognized text. When the scan has no selectable words, the Persian side keeps the original page image as well as the text.
 
 ### Preview without opening a window
 

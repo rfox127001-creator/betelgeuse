@@ -328,6 +328,228 @@ pub fn parse_pdftotext_bbox(html: &str) -> Vec<WordBox> {
     words
 }
 
+/// A horizontal band is read left to right, one column at a time.
+/// Only sort references. The persisted word offsets use Poppler's order.
+pub(crate) struct Column<'a> {
+    pub bounds: [f32; 4],
+    pub rows: Vec<Vec<&'a WordBox>>,
+}
+
+pub(crate) fn word_rows(words: &[WordBox]) -> Vec<Vec<&WordBox>> {
+    let mut sorted: Vec<_> = words.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.y0.total_cmp(&b.y0));
+    let mut rows: Vec<Vec<&WordBox>> = Vec::new();
+    for word in sorted {
+        if let Some(row) = rows
+            .last_mut()
+            .filter(|r| word.y0 < (r[0].y0 + r[0].y1) * 0.5)
+        {
+            row.push(word);
+        } else {
+            rows.push(vec![word]);
+        }
+    }
+    for row in &mut rows {
+        row.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    }
+    rows
+}
+
+pub(crate) fn columns<'a>(rows: &[Vec<&'a WordBox>]) -> Vec<Column<'a>> {
+    // Repeated aligned starts after a wide gutter, with running prose on
+    // both sides. Sparse labels, numeric cells and program listings abstain.
+    if rows
+        .iter()
+        .flatten()
+        .any(|w| w.text.chars().any(char::is_control))
+        || rows.iter().any(|row| {
+            row.first().is_some_and(|w| w.text == "Table")
+                && row
+                    .get(1)
+                    .is_some_and(|w| w.text.starts_with(|c: char| c.is_ascii_digit()))
+        })
+    {
+        return vec![];
+    }
+    let mut starts: Vec<(f32, f32, usize)> = vec![];
+    let prose = |slice: &[&WordBox]| {
+        slice
+            .iter()
+            .filter(|w| w.text.chars().filter(|c| c.is_alphabetic()).count() >= 3)
+            .count()
+            >= 4
+            && !slice
+                .iter()
+                .any(|w| w.text.contains([';', '{', '}', '=', '|', '\\', '_']))
+    };
+    for row in rows {
+        for (i, pair) in row.windows(2).enumerate() {
+            let x = pair[1].x0;
+            if !(0.24..0.81).contains(&x)
+                || x - pair[0].x1 < 0.034
+                || !prose(&row[..=i])
+                || !prose(&row[i + 1..])
+            {
+                continue;
+            }
+            if let Some(a) = starts.iter_mut().find(|a| (a.0 - x).abs() < 0.009) {
+                a.1 = a.1.max(pair[0].x1);
+                a.2 += 1;
+            } else {
+                starts.push((x, pair[0].x1, 1));
+            }
+        }
+    }
+    let mut cuts: Vec<_> = starts
+        .into_iter()
+        .filter(|a| {
+            let x = (a.0 + a.1) * 0.5;
+            let crossing = rows
+                .iter()
+                .filter(|row| row.iter().any(|w| w.x0 < x && w.x1 > x))
+                .count();
+            a.2 >= 5 && crossing < a.2
+        })
+        .map(|a| (a.0 + a.1) * 0.5)
+        .collect();
+    if cuts.is_empty() {
+        return vec![];
+    }
+    cuts.sort_by(f32::total_cmp);
+    let mut result = vec![];
+    let mut top = 0.;
+    let mut first = 0;
+    for i in 0..=rows.len() {
+        let mut gap = false;
+        if let Some(row) = rows.get(i) {
+            let crosses = cuts.iter().any(|&x| {
+                row.iter().any(|w| w.x0 < x && w.x1 > x)
+                    || row
+                        .windows(2)
+                        .any(|p| p[0].x1 <= x && p[1].x0 >= x && p[1].x0 - p[0].x1 < 0.025)
+            });
+            // A centered caption can fit entirely inside the middle column.
+            // A tall gap common to every column can hold an unlabelled plate.
+            let centered = (row[0].x0 + row.last().unwrap().x1 - 1.).abs() < 0.15;
+            let isolated = centered
+                && !row.windows(2).any(|p| p[1].x0 - p[0].x1 > 0.034)
+                && (matches!(row[0].text.as_str(), "Figure" | "Fig.")
+                    || i == 0
+                    || row[0].y1 - row[0].y0 > 1.2 * (rows[i - 1][0].y1 - rows[i - 1][0].y0));
+            if !crosses && !isolated {
+                if i == first
+                    || row[0].y0 - rows[i - 1].iter().map(|w| w.y1).fold(top, f32::max) < 0.065
+                {
+                    continue;
+                }
+                gap = true;
+            }
+        }
+        let mut bottom = rows.get(i).map_or(1., |r| r[0].y0);
+        // A spanning caption owns the preceding gap, including any
+        // drawing over the gutters. Stop each narrow strip above it.
+        if (gap
+            || rows
+                .get(i)
+                .is_some_and(|r| matches!(r[0].text.as_str(), "Figure" | "Fig.")))
+            && first < i
+        {
+            bottom = rows[i - 1]
+                .iter()
+                .map(|w| w.y1)
+                .fold(top, f32::max)
+                .min(bottom);
+        }
+        let mut left = 0.;
+        for right in cuts.iter().copied().chain([1.]) {
+            let mut lines = vec![];
+            for row in &rows[first..i] {
+                let line: Vec<_> = row
+                    .iter()
+                    .copied()
+                    .filter(|w| w.x0 >= left && w.x0 < right)
+                    .collect();
+                if !line.is_empty() {
+                    lines.push(line);
+                }
+            }
+            if !lines.is_empty() {
+                result.push(Column {
+                    bounds: [left, top, right, bottom],
+                    rows: lines,
+                });
+            }
+            left = right;
+        }
+        if gap {
+            top = rows[i][0].y0;
+            result.push(Column {
+                bounds: [0., bottom, 1., top],
+                rows: vec![],
+            });
+            first = i;
+        } else if let Some(row) = rows.get(i) {
+            top = row.iter().map(|w| w.y1).fold(bottom, f32::max);
+            result.push(Column {
+                bounds: [0., bottom, 1., top],
+                rows: vec![row.clone()],
+            });
+            first = i + 1;
+        }
+    }
+    result
+}
+
+pub(crate) fn reading_text(original: String, words: &[WordBox]) -> String {
+    reordered_text(&original, words).unwrap_or(original)
+}
+
+pub(crate) fn reordered_text(original: &str, words: &[WordBox]) -> Option<String> {
+    // Poppler's raw and positioned streams don't always encode the same glyphs.
+    // Do not reconstruct decorative or damaged text containing control bytes.
+    if original
+        .chars()
+        .any(|c| c.is_control() && !c.is_whitespace())
+    {
+        return None;
+    }
+    column_text(words).filter(|text| !original.split_whitespace().eq(text.split_whitespace()))
+}
+
+pub(crate) fn column_text(words: &[WordBox]) -> Option<String> {
+    let rows = word_rows(words);
+    let layout = columns(&rows);
+    if layout.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for column in layout {
+        if column.rows.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        let mut last = 0.;
+        for (i, row) in column.rows.iter().enumerate() {
+            if i > 0 {
+                out.push('\n');
+                if row[0].y0 - last > row[0].y1 - row[0].y0 || row[0].text == "Figure" {
+                    out.push('\n');
+                }
+            }
+            for (j, w) in row.iter().enumerate() {
+                if j > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&w.text);
+            }
+            last = row[0].y1;
+        }
+    }
+    Some(out)
+}
+
 /// Renders a single 1-based PDF page to raw RGBA8 pixels via native Poppler `pdftoppm`.
 /// Keeps the full crisp HiDPI resolution (1536..=2400px wide when `supersample` is true)
 /// so the GPU's trilinear mipmapping renders razor-sharp typography at every zoom level.
@@ -580,6 +802,82 @@ pub fn search_pdf_pages(path: &Path, query: &str) -> Result<Vec<usize>, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_prose_by_column_without_changing_word_indices() {
+        let mut words = vec![];
+        for n in 0..6 {
+            for (x, line) in [
+                (0.05, "Left side has some words"),
+                (0.55, "Right side has more words"),
+            ] {
+                for (i, t) in line.split_whitespace().enumerate() {
+                    let x = x + i as f32 * 0.08;
+                    let y = n as f32 * 0.03;
+                    words.push(WordBox {
+                        text: t.into(),
+                        x0: x,
+                        x1: x + 0.07,
+                        y0: y,
+                        y1: y + 0.02,
+                        continuations: vec![],
+                    });
+                }
+            }
+        }
+        let text = column_text(&words).unwrap();
+        assert!(text.rfind("Left") < text.find("Right"));
+        assert_eq!(words[5].text, "Right");
+        let original = text.replace("\n\n", "\n");
+        assert_eq!(reading_text(original.clone(), &words), original);
+        let mut table = words.clone();
+        for word in &mut table {
+            word.text = "1234".into();
+        }
+        assert!(column_text(&table).is_none());
+        for word in &mut table {
+            word.text = "run();".into();
+        }
+        assert!(column_text(&table).is_none());
+        words.retain(|w| w.x0 < 0.5);
+        assert!(column_text(&words).is_none());
+    }
+
+    #[test]
+    fn centered_caption_interrupts_three_columns() {
+        let mut words = vec![];
+        for n in 0..8 {
+            for (x, name) in [(0.04, "West"), (0.36, "Middle"), (0.68, "East")] {
+                for (i, t) in [name, "has", "some", "text"].iter().enumerate() {
+                    let x = x + i as f32 * 0.06;
+                    let y = n as f32 * 0.03 + if n >= 4 { 0.2 } else { 0. };
+                    words.push(WordBox {
+                        text: t.to_string(),
+                        x0: x,
+                        x1: x + 0.055,
+                        y0: y,
+                        y1: y + 0.02,
+                        continuations: vec![],
+                    });
+                }
+            }
+        }
+        words.push(WordBox {
+            text: "Figure".into(),
+            x0: 0.43,
+            x1: 0.57,
+            y0: 0.26,
+            y1: 0.28,
+            continuations: vec![],
+        });
+        let text = column_text(&words).unwrap();
+        let (above, below) = text.split_once("Figure").unwrap();
+        for part in [above, below] {
+            assert!(part.rfind("West") < part.find("Middle"));
+            assert!(part.rfind("Middle") < part.find("East"));
+            assert_eq!(part.matches("East").count(), 4);
+        }
+    }
 
     #[cfg(windows)]
     #[test]
