@@ -3,6 +3,7 @@
 mod ai_server;
 mod ai_setup;
 mod bilingual;
+mod built_in;
 mod book_tabs;
 mod bookshelf;
 mod dictionary;

@@ -13,6 +13,7 @@ pub enum TranslatorBackend {
     LibreTranslate,
     OpenAiCompatible,
     OfflineModel,
+    BuiltIn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -64,6 +65,7 @@ impl TranslatorConfig {
                 "" => format!("AI at {}", ai_server::host(&self.openai_base_url)),
                 model => model.to_owned(),
             },
+            TranslatorBackend::BuiltIn => "Built-in translator".to_owned(),
             TranslatorBackend::OfflineModel => {
                 match offline_model::name(Path::new(self.offline_model.trim())).as_str() {
                     "" => "the offline model".to_owned(),
@@ -78,7 +80,7 @@ impl TranslatorConfig {
         let url = match self.backend {
             TranslatorBackend::LibreTranslate => &self.libretranslate_url,
             TranslatorBackend::OpenAiCompatible => &self.openai_base_url,
-            TranslatorBackend::OfflineModel => return None,
+            TranslatorBackend::OfflineModel | TranslatorBackend::BuiltIn => return None,
         };
         (!ai_server::is_local(url)).then(|| ai_server::host(url))
     }
@@ -205,6 +207,15 @@ pub fn translate_or_explain(
             }
             let translated = crate::libre::translate(&cfg.libretranslate_url, text, &glossary)?;
             Ok(polish_persian_output(&translated))
+        }
+        TranslatorBackend::BuiltIn => {
+            if explain {
+                return Err(
+                    "The built-in translator can only translate. Choose an AI model in AI Setup for Explain Simply."
+                        .to_string(),
+                );
+            }
+            Ok(polish_persian_output(&crate::built_in::translate(text, &glossary)?))
         }
         TranslatorBackend::OfflineModel => {
             if explain {

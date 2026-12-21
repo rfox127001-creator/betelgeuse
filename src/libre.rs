@@ -258,7 +258,7 @@ pub fn translate(url: &str, text: &str, glossary: &Glossary) -> Result<String, S
     translate_with(text, glossary, |batch| request(url, batch))
 }
 
-fn translate_with(
+pub(crate) fn translate_with(
     text: &str,
     glossary: &Glossary,
     mut send: impl FnMut(&[String]) -> Result<Vec<String>, String>,
@@ -528,6 +528,9 @@ The container is restarted.";
             cfg.backend = TranslatorBackend::OpenAiCompatible;
             cfg.openai_base_url = url;
             cfg.openai_model = std::env::var("LIVE_MODEL").unwrap_or_default();
+        }
+        if std::env::var_os("LIVE_BUILT_IN").is_some() {
+            cfg.backend = TranslatorBackend::BuiltIn;
         }
         // LIVE_GGUF=model.gguf, and LIVE_LLAMA=llama-server when it is not installed.
         if let Ok(model) = std::env::var("LIVE_GGUF") {

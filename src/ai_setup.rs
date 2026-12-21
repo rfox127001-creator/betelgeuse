@@ -87,6 +87,13 @@ impl SmartPdfReaderApp {
         changed |= ui
             .radio_value(
                 backend,
+                TranslatorBackend::BuiltIn,
+                "Built-in (offline, nothing to start)",
+            )
+            .changed();
+        changed |= ui
+            .radio_value(
+                backend,
                 TranslatorBackend::LibreTranslate,
                 "LibreTranslate (fast, offline, simpler)",
             )
@@ -101,6 +108,9 @@ impl SmartPdfReaderApp {
         ui.separator();
         match self.state.translator.backend {
             TranslatorBackend::OpenAiCompatible => changed |= self.draw_ai_server(ctx, ui),
+            TranslatorBackend::BuiltIn => {
+                ui.small("Translates inside Betelgeuse. No server or internet is needed.");
+            }
             TranslatorBackend::OfflineModel => changed |= self.draw_offline_model(ui),
             TranslatorBackend::LibreTranslate => {
                 ui.label("LibreTranslate URL:");

@@ -5,7 +5,13 @@ edition = "2021"
 license = "MIT"
 description = "Betelgeuse — a fast, zero-browser native Rust PDF & EPUB reader with 20 Eye-Care themes, Auto Best View, true Multiply highlights, and Persian RTL translation."
 
+[features]
+# Needs CMake and a C++ compiler while building; nothing extra while running.
+built-in-translator = ["dep:ct2rs", "dep:anyhow"]
+
 [dependencies]
+anyhow = { version = "1", optional = true }
+ct2rs = { version = "0.12", default-features = false, features = ["sentencepiece", "ruy"], optional = true }
 base64 = "0.22"
 eframe = "0.29"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
