@@ -171,8 +171,13 @@ pub(crate) fn needs_math_font(line: &str) -> bool {
     line.contains(|c: char| "∈∉∅∪∩⊂⊆⇒⇔∀∃∧∨".contains(c))
 }
 
+/// Numbers read left to right in Persian too, with their decimal, thousands and percent signs.
+fn is_rtl_char(c: char) -> bool {
+    is_persian_arabic(c) && !matches!(c, '۰'..='۹' | '٠'..='٩' | '٪' | '٫' | '٬')
+}
+
 fn is_ltr_token_char(c: char) -> bool {
-    !is_persian_arabic(c) && (c.is_alphanumeric() || matches!(c, '∫' | '√' | '∞' | '∂' | '∑' | '∅'))
+    !is_rtl_char(c) && (c.is_alphanumeric() || matches!(c, '∫' | '√' | '∞' | '∂' | '∑' | '∅'))
 }
 
 /// Converts one logical line into visual LTR-printable string for `egui`,
@@ -199,13 +204,13 @@ pub(crate) fn reorder_runs<T: Copy>(chars: &[(char, T)]) -> Vec<(char, T)> {
     let mut end = chars.len();
     while end > 0 {
         let (c, tag) = chars[end - 1];
-        if is_persian_arabic(c) || c.is_whitespace() || ".,;:!?".contains(c) {
+        if is_rtl_char(c) || c.is_whitespace() || ".,;:!?".contains(c) {
             visual.push((c, tag));
             end -= 1;
             continue;
         }
         let mut start = end - 1;
-        while start > 0 && !is_persian_arabic(chars[start - 1].0) {
+        while start > 0 && !is_rtl_char(chars[start - 1].0) {
             start -= 1;
         }
         while start < end && chars[start].0.is_whitespace() {
@@ -318,6 +323,28 @@ mod tests {
         }
         let line = reorder_line_for_egui("برای Linux (نمونه) استفاده");
         assert!(line.contains(&format!("({}) Linux", reorder_line_for_egui("نمونه"))));
+    }
+
+    #[test]
+    fn persian_numbers_are_not_reversed() {
+        for number in [
+            "۱۴۰۳",
+            "۱۲٫۵",
+            "۱٬۰۰۰",
+            "۲۵٪",
+            "۱۲:۳۰",
+            "۳-۵",
+            "١٢٫٥٠",
+            "Linux ۷.۳",
+        ] {
+            for line in [format!("مقدار {number} است."), format!("مقدار {number}.")] {
+                let shown = reorder_line_for_egui(&line);
+                assert!(shown.contains(number), "{line} => {shown}");
+            }
+        }
+        // A list keeps its order for someone reading from the right.
+        assert_eq!(reorder_line_for_egui("۱۰، ۲۰"), "۲۰ ،۱۰");
+        assert!(reorder_line_for_egui("(۱۲) و").ends_with("(۱۲)"));
     }
 
     #[test]
