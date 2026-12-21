@@ -370,6 +370,12 @@ impl SmartPdfReaderApp {
                 }
             }
         });
+        changed |= ui
+            .checkbox(
+                &mut translator.use_graphics_card,
+                "Use a separate graphics card when the model fits in its memory",
+            )
+            .changed();
         if !found {
             ui.small("It is a free program, part of llama.cpp. Download it for your system, unpack it, and choose the file llama-server.");
             ui.hyperlink_to("Download llama.cpp", offline_model::PROGRAM_PAGE);

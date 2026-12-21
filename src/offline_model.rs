@@ -35,6 +35,82 @@ fn slots(cpus: usize) -> usize {
     }
 }
 
+/// Where the model runs, and how many paragraphs it translates at once.
+#[derive(Clone, Debug, PartialEq)]
+struct Plan {
+    device: String,
+    slots: usize,
+}
+
+impl Plan {
+    fn processor() -> Self {
+        Self {
+            device: "none".into(),
+            slots: slots(cpus()),
+        }
+    }
+}
+
+/// Memory in MiB for one paragraph, and for the work of the model itself.
+/// Measured with a 1.8B model; if another model needs more, the processor takes over.
+const SLOT_MEMORY: u64 = 130;
+const WORK_MEMORY: u64 = 150;
+
+/// Chooses a separate graphics card that has room for the whole model.
+/// Graphics inside the processor share its memory and were slower than the processor.
+fn graphics_plan(devices: &str, model_bytes: u64) -> Option<Plan> {
+    devices
+        .lines()
+        .filter_map(|line| {
+            // `  Vulkan1: NVIDIA GeForce MX330 (2294 MiB, 2226 MiB free)`
+            let (device, rest) = line.trim().split_once(": ")?;
+            let (name, memory) = rest.rsplit_once(" (")?;
+            let name = name.to_lowercase();
+            let shared = [
+                "intel",
+                "radeon graphics",
+                "radeon(tm) graphics",
+                "llvmpipe",
+            ];
+            if device.contains(' ') || shared.iter().any(|part| name.contains(part)) {
+                return None;
+            }
+            let free: u64 = memory.split_once(", ")?.1.split(' ').next()?.parse().ok()?;
+            let left = free.checked_sub(model_bytes.div_ceil(1 << 20) + WORK_MEMORY)?;
+            let slots = (left / SLOT_MEMORY).min(4) as usize;
+            (slots > 0).then(|| {
+                (
+                    free,
+                    Plan {
+                        device: device.to_owned(),
+                        slots,
+                    },
+                )
+            })
+        })
+        .max_by_key(|(free, _)| *free)
+        .map(|(_, plan)| plan)
+}
+
+fn choose_plan(program: &Path, model: &Path, graphics: bool) -> Plan {
+    if !graphics {
+        return Plan::processor();
+    }
+    // Asking takes a moment and only matters while no server runs.
+    let output = crate::process::command(program)
+        .arg("--list-devices")
+        .stdin(Stdio::null())
+        .output();
+    let size = std::fs::metadata(model).map_or(u64::MAX, |file| file.len());
+    output
+        .ok()
+        .and_then(|output| {
+            let text = [output.stdout, output.stderr].concat();
+            graphics_plan(&String::from_utf8_lossy(&text), size)
+        })
+        .unwrap_or_else(Plan::processor)
+}
+
 fn cpus() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from)
 }
@@ -48,6 +124,8 @@ struct Running {
     owner: Option<std::thread::ThreadId>,
     stopping: bool,
     last_used: Instant,
+    plan: Plan,
+    graphics: bool,
 }
 
 impl Drop for Running {
@@ -58,6 +136,8 @@ impl Drop for Running {
 }
 
 static REAPER_RUNNING: AtomicBool = AtomicBool::new(false);
+/// One failure is enough: later pages go straight to the processor.
+static CARD_FAILED: AtomicBool = AtomicBool::new(false);
 static CLOSED: AtomicBool = AtomicBool::new(false);
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 
@@ -101,6 +181,7 @@ pub fn name(model: &Path) -> String {
 pub fn translate(
     program: &str,
     model: &str,
+    graphics: bool,
     text: &str,
     glossary: &Glossary,
     cancelled: &(dyn Fn() -> bool + Sync),
@@ -109,9 +190,10 @@ pub fn translate(
     // Code-only pages never open the model. All workers share one idle lease.
     let server = OnceLock::new();
     let owner = std::thread::current().id();
-    translate_with(text, glossary, slots(cpus()), cancelled, |prompt| {
+    // The server queues what does not fit, so the graphics card may have fewer places.
+    translate_with(text, glossary, slots(cpus()).max(4), cancelled, |prompt| {
         let server = server
-            .get_or_init(|| InUse::start(&program, &model, owner, cancelled))
+            .get_or_init(|| InUse::start(&program, &model, graphics, owner, cancelled))
             .as_ref()
             .map_err(Clone::clone)?;
         ai_server::chat(
@@ -259,6 +341,32 @@ impl InUse {
     fn start(
         program: &Path,
         model: &Path,
+        graphics: bool,
+        owner: std::thread::ThreadId,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, String> {
+        let first = Self::start_once(program, model, graphics, owner, cancelled)?;
+        let on_card = running().as_ref().is_some_and(|server| {
+            server.base == first.0 && server.plan.device != Plan::processor().device
+        });
+        match first.wait_until_ready() {
+            Ok(()) => Ok(first),
+            // The card may be too full or its driver too old. The processor always works.
+            Err(_) if on_card && !cancelled() && !CLOSED.load(Ordering::Relaxed) => {
+                drop(first);
+                CARD_FAILED.store(true, Ordering::Relaxed);
+                let second = Self::start_once(program, model, graphics, owner, cancelled)?;
+                second.wait_until_ready()?;
+                Ok(second)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn start_once(
+        program: &Path,
+        model: &Path,
+        graphics: bool,
         owner: std::thread::ThreadId,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Self, String> {
@@ -271,12 +379,13 @@ impl InUse {
                 !server.stopping
                     && server.program == program
                     && server.model == model
+                    && server.graphics == graphics
                     && matches!(server.child.try_wait(), Ok(None))
             });
             if !usable {
                 // Closes the server of another model first, so that both never fill the memory.
                 *slot = None;
-                *slot = Some(spawn(program, model)?);
+                *slot = Some(spawn(program, model, graphics)?);
                 if !REAPER_RUNNING.swap(true, Ordering::Relaxed) {
                     std::thread::spawn(close_when_idle);
                 }
@@ -287,9 +396,7 @@ impl InUse {
             server.users += 1;
             server.base.clone()
         };
-        let in_use = Self(base);
-        in_use.wait_until_ready()?;
-        Ok(in_use)
+        Ok(Self(base))
     }
 
     fn wait_until_ready(&self) -> Result<(), String> {
@@ -334,25 +441,28 @@ impl Drop for InUse {
     }
 }
 
-fn spawn(program: &Path, model: &Path) -> Result<Running, String> {
+fn spawn(program: &Path, model: &Path, graphics: bool) -> Result<Running, String> {
     let port = TcpListener::bind("127.0.0.1:0")
         .and_then(|socket| socket.local_addr())
         .map_err(|err| format!("Could not find a free port: {err}"))?
         .port();
     // 127.0.0.1: no other computer can reach the model.
-    let cpus = cpus();
-    let slots = slots(cpus);
+    let plan = choose_plan(
+        program,
+        model,
+        graphics && !CARD_FAILED.load(Ordering::Relaxed),
+    );
     let child = crate::process::command(program)
         .arg("-m")
         .arg(model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-        .args(["-dev", "none", "--prio", "-1", "--jinja"])
-        .args(["-t", &(cpus / 2).max(1).to_string()])
+        .args(["-dev", &plan.device, "--prio", "-1", "--jinja"])
+        .args(["-t", &(cpus() / 2).max(1).to_string()])
         .args([
             "-c",
-            &(CONTEXT * slots).to_string(),
+            &(CONTEXT * plan.slots).to_string(),
             "-np",
-            &slots.to_string(),
+            &plan.slots.to_string(),
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -368,6 +478,8 @@ fn spawn(program: &Path, model: &Path) -> Result<Running, String> {
         owner: None,
         stopping: false,
         last_used: Instant::now(),
+        plan,
+        graphics,
     })
 }
 
@@ -422,10 +534,72 @@ mod tests {
     }
 
     #[test]
+    fn a_separate_card_is_used_only_when_the_model_fits() {
+        let devices = "Available devices:
+  Vulkan0: Intel(R) Iris(R) Xe Graphics (TGL GT2) (14759 MiB, 6250 MiB free)
+  Vulkan1: NVIDIA GeForce MX330 (2294 MiB, 2226 MiB free)";
+        let plan = |mib: u64| graphics_plan(devices, mib << 20);
+        let card = |slots| {
+            Some(Plan {
+                device: "Vulkan1".into(),
+                slots,
+            })
+        };
+        assert_eq!(plan(1407), card(4));
+        assert_eq!(plan(1821), card(1));
+        assert_eq!(plan(2100), None);
+        assert_eq!(graphics_plan("", 1), None);
+        assert_eq!(graphics_plan("Vulkan0: odd (", 1), None);
+        let big = "CUDA0: NVIDIA GeForce RTX 4070 Ti (12281 MiB, 11000 MiB free)";
+        assert_eq!(graphics_plan(big, 1).unwrap().device, "CUDA0");
+        assert_eq!(
+            graphics_plan(
+                "Vulkan0: AMD Radeon Graphics (RADV) (8000 MiB, 8000 MiB free)",
+                1
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failing_card_falls_back_to_the_processor() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = SERVER_TEST.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (program, log) = (dir.path().join("server"), dir.path().join("log"));
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = --list-devices ]; then echo '  Vulkan1: Card (9000 MiB, 9000 MiB free)'; else echo \"$@\" >> {}; exit 1; fi\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = program.to_str().unwrap();
+        assert!(translate(path, path, true, "Hello.", &Glossary::default(), &|| false).is_err());
+        CARD_FAILED.store(false, Ordering::Relaxed);
+        let log = std::fs::read_to_string(log).unwrap();
+        let used: Vec<_> = log
+            .lines()
+            .map(|line| {
+                line.split("-dev ")
+                    .nth(1)
+                    .unwrap()
+                    .split(' ')
+                    .next()
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(used, ["Vulkan1", "none"]);
+    }
+
+    #[test]
     fn missing_pieces_are_explained_and_nothing_starts() {
         let glossary = Glossary::default();
         let ask = |program: &str, model: &str| {
-            translate(program, model, "Some text.", &glossary, &|| false).unwrap_err()
+            translate(program, model, true, "Some text.", &glossary, &|| false).unwrap_err()
         };
         assert!(ask("", "").contains("Choose a model file"));
         assert!(ask("", "/nowhere/small.gguf").contains("small is not there"));
@@ -569,6 +743,7 @@ mod tests {
             translate(
                 program.to_str().unwrap(),
                 program.to_str().unwrap(),
+                false,
                 "Hello.",
                 &Glossary::default(),
                 &|| false,
@@ -595,6 +770,7 @@ mod tests {
         let error = translate(
             program.to_str().unwrap(),
             model.path().to_str().unwrap(),
+            true,
             "Some text.",
             &Glossary::default(),
             &|| false,

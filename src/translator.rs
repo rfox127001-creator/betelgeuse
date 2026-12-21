@@ -55,6 +55,8 @@ pub struct TranslatorConfig {
     /// Path of `llama-server`. Empty: use the installed one.
     pub offline_program: String,
     pub improve_in_background: bool,
+    /// Run the offline model on a separate graphics card when it fits there.
+    pub use_graphics_card: bool,
     pub term_style: PersianTermStyle,
     #[serde(deserialize_with = "saved_glossary")]
     pub glossary: String,
@@ -118,6 +120,7 @@ impl Default for TranslatorConfig {
             offline_model: String::new(),
             offline_program: String::new(),
             improve_in_background: true,
+            use_graphics_card: true,
             term_style: PersianTermStyle::PersianWithEnglish,
             glossary: glossary::DEFAULT.to_owned(),
         }
@@ -275,6 +278,7 @@ pub fn translate_cancellable(
             let translated = offline_model::translate(
                 &cfg.offline_program,
                 &cfg.offline_model,
+                cfg.use_graphics_card,
                 text,
                 &glossary,
                 cancelled.unwrap_or(&|| false),
