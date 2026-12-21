@@ -319,23 +319,21 @@ fn translate_chapter_with(
     mut translate: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
     let mut translated = Vec::new();
-    for group in chapter.blocks.chunk_by(|left, right| {
-        left.kind != BlockKind::Preformatted && right.kind != BlockKind::Preformatted
-    }) {
+    // Reserve blank lines for block boundaries in the existing plain-text cache.
+    for block in &chapter.blocks {
         if cancelled() {
             return Ok(None);
         }
-        if group[0].kind == BlockKind::Preformatted {
-            translated.push(group[0].text.clone());
-            continue;
+        match block.kind {
+            BlockKind::Ornament | BlockKind::Image { .. } => continue,
+            BlockKind::Preformatted => {
+                translated.push(block.text.clone());
+                continue;
+            }
+            _ => {}
         }
-        let prose = group
-            .iter()
-            .filter(|block| block.kind != BlockKind::Ornament)
-            .map(|block| block.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        for chunk in chapter_chunks(&prose, 2_800) {
+        let mut parts = Vec::new();
+        for chunk in chapter_chunks(&block.text, 2_800) {
             if cancelled() {
                 return Ok(None);
             }
@@ -346,8 +344,15 @@ fn translate_chapter_with(
             if output.trim().is_empty() {
                 return Err("The translation service returned empty text.".to_owned());
             }
-            translated.push(output);
+            parts.extend(
+                output
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
         }
+        translated.push(parts.join("\n"));
     }
     Ok((!cancelled() && !translated.is_empty()).then(|| translated.join("\n\n")))
 }

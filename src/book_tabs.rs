@@ -62,6 +62,7 @@ pub(super) struct BookTab {
     pub(super) layout: PageLayout,
     pub(super) pending_search_jump: Option<usize>,
     pub(super) bilingual_split: bool,
+    pub(super) pdf_figures: Option<bilingual::PdfFigures>,
     pub(super) bilingual_fraction: f32,
     pub(super) dictionary_meaning: String,
     pub(super) ocr_consent_page: Option<usize>,
@@ -147,6 +148,7 @@ impl BookTab {
             },
             pending_search_jump: None,
             bilingual_split: false,
+            pdf_figures: None,
             bilingual_fraction: 0.5,
             dictionary_meaning: String::new(),
             ocr_consent_page: None,
@@ -179,6 +181,7 @@ impl SmartPdfReaderApp {
         self.stop_read_aloud();
         let tab = &mut self.tabs[self.active_tab];
         // The inactive tab holds its geometry and selection. Raster pixels are rebuilt on return.
+        tab.epub_view.textures.clear();
         tab.tex_cache.clear();
         tab.raw_cache.clear();
         tab.in_flight_renders.clear();

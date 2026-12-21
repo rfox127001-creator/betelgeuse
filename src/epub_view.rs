@@ -3,7 +3,9 @@ use eframe::egui::{
     text::{CCursor, LayoutJob, TextFormat},
     Color32, FontId, Galley, Pos2, Rect, Sense, Stroke, Vec2,
 };
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+type Textures = HashMap<String, Option<egui::TextureHandle>>;
 
 use crate::epub::{BlockKind, Chapter, ListMarker};
 use crate::pdf_engine::{CropBounds, WordBox};
@@ -16,6 +18,10 @@ use super::{SmartPdfReaderApp, ThemePalette};
 #[derive(Default)]
 pub struct EpubView {
     layout: Option<ChapterLayout>,
+    paired: Option<ChapterLayout>,
+    saved: Option<String>,
+    offset: f32,
+    pub(super) textures: Textures,
     pub pending_fraction: Option<f32>,
     pub(super) keyboard_scroll: Option<KeyboardScroll>,
 }
@@ -36,12 +42,15 @@ struct LayoutKey {
 
 struct ChapterLayout {
     key: LayoutKey,
+    starts: Vec<f32>,
+    quiet: bool,
     lines: Vec<Line>,
     decorations: Vec<Decoration>,
     height: f32,
 }
 
 enum Decoration {
+    Picture(usize, Rect),
     CodePanel(Rect),
     Divider(f32),
     Marker(Line),
@@ -57,6 +66,17 @@ struct Token {
     index: usize,
     prefix: String,
     text: String,
+}
+
+impl EpubView {
+    pub(super) fn can_pair(&self, page: usize, chapter: &Chapter, text: &str) -> bool {
+        (self
+            .paired
+            .as_ref()
+            .is_some_and(|layout| layout.key.page == page)
+            && self.saved.as_deref() == Some(text))
+            || chapter.translations(text).is_some()
+    }
 }
 
 pub(super) fn code_font_family() -> egui::FontFamily {
@@ -94,6 +114,16 @@ impl SmartPdfReaderApp {
         ui: &mut egui::Ui,
         palette: ThemePalette,
     ) {
+        self.draw_columns(ctx, ui, palette, None);
+    }
+
+    pub(super) fn draw_columns(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        palette: ThemePalette,
+        split: Option<(Rect, Rect)>,
+    ) {
         let Some(book) = self.tabs[self.active_tab].epub.as_ref().cloned() else {
             return;
         };
@@ -102,11 +132,13 @@ impl SmartPdfReaderApp {
             return;
         };
         let font_size = self.state.epub_font_size.clamp(12.0, 40.0);
-        let available = ui.available_width();
+        let available = split.map_or(ui.available_width(), |(a, _)| a.width());
+        let column_width = |w: f32| {
+            (w - (w * 0.08).clamp(20.0, 64.0)).clamp(1.0, (font_size * 38.0).clamp(440.0, 860.0))
+        };
         let key = LayoutKey {
             page,
-            width: (available - (available * 0.08).clamp(20.0, 64.0))
-                .clamp(1.0, (font_size * 38.0).clamp(440.0, 860.0)),
+            width: column_width(available),
             font_size,
             line_spacing: self.state.epub_line_spacing.clamp(1.0, 2.4),
             pixels_per_point: ctx.pixels_per_point(),
@@ -119,21 +151,44 @@ impl SmartPdfReaderApp {
             .books
             .get(&book_key)
             .map_or(0.0, |b| b.epub_scroll);
-        if self.tabs[self.active_tab]
-            .epub_view
-            .layout
-            .as_ref()
-            .is_none_or(|layout| layout.key != key)
+        let second = split.map(|(_, b)| LayoutKey {
+            width: column_width(b.width()),
+            ..key
+        });
+        let saved = second.and_then(|_| self.state.books.get(&book_key)?.translations.get(&page));
+        let tab = &mut self.tabs[self.active_tab];
+        let view = &mut tab.epub_view;
+        if view.layout.as_ref().map(|l| l.key) != Some(key)
+            || view.paired.as_ref().map(|l| l.key) != second
+            || view.saved.as_ref() != saved
         {
-            let (layout, words) = layout_chapter(ctx, chapter, key);
-            self.tabs[self.active_tab].word_cache.clear();
-            self.tabs[self.active_tab].word_cache.insert(page, words);
-            self.tabs[self.active_tab].epub_view.layout = Some(layout);
-            self.tabs[self.active_tab]
-                .epub_view
-                .pending_fraction
-                .get_or_insert(saved_fraction);
-            self.tabs[self.active_tab].selection_popup = None;
+            let mapped = saved.and_then(|text| chapter.translations(text));
+            let (layout, paired, words) = if second.is_some() {
+                layout_columns(ctx, chapter, key, second, mapped.as_deref())
+            } else {
+                let (layout, words) = layout_chapter(ctx, chapter, key);
+                (layout, None, words)
+            };
+            tab.word_cache.clear();
+            tab.word_cache.insert(page, words);
+            let mut fraction = saved_fraction;
+            if let Some(old) = view.layout.as_ref().filter(|l| l.key.page == page) {
+                let i = old
+                    .starts
+                    .partition_point(|y| *y <= view.offset)
+                    .saturating_sub(1);
+                if view.offset > 0.0 && i < layout.starts.len() {
+                    let offset = layout.starts[i] + view.offset - old.starts[i];
+                    fraction = offset / (layout.height - ui.available_height()).max(1.0);
+                } else {
+                    fraction = 0.0;
+                }
+            }
+            view.pending_fraction.get_or_insert(fraction);
+            view.layout = Some(layout);
+            view.paired = paired;
+            view.saved = saved.cloned();
+            tab.selection_popup = None;
         }
         self.tabs[self.active_tab].pending_scroll_to_page = None;
         let layout = self.tabs[self.active_tab].epub_view.layout.take().unwrap();
@@ -156,55 +211,128 @@ impl SmartPdfReaderApp {
             scroll = scroll.vertical_scroll_offset((start + delta).clamp(0.0, max_scroll));
         }
         let output = scroll.show_viewport(ui, |ui, viewport| {
+            let view = &mut self.tabs[self.active_tab].epub_view;
             let (content, _) = ui.allocate_exact_size(
                 Vec2::new(ui.available_width(), layout.height),
                 Sense::hover(),
             );
-            let rect = Rect::from_min_size(
-                Pos2::new(content.center().x - key.width * 0.5, content.top()),
-                Vec2::new(key.width, layout.height),
-            );
-            let painter = ui.painter().with_clip_rect(rect);
-            for decoration in &layout.decorations {
-                match decoration {
-                    Decoration::CodePanel(panel) => {
-                        let panel = panel.translate(rect.min.to_vec2());
-                        if ui.is_rect_visible(panel) {
-                            painter.rect_filled(panel, 6.0, palette.panel_bg);
-                            painter.rect_stroke(panel, 6.0, Stroke::new(1.0_f32, palette.border));
+            let (left, right) = split.unwrap_or((content, content));
+            let mut visible = HashSet::new();
+            let mut paint = |layout: &ChapterLayout, column: Rect| {
+                let key = layout.key;
+                let rect = Rect::from_min_size(
+                    Pos2::new(column.center().x - key.width * 0.5, content.top()),
+                    Vec2::new(key.width, layout.height),
+                );
+                let painter = ui.painter().with_clip_rect(rect);
+                for decoration in &layout.decorations {
+                    match decoration {
+                        Decoration::Picture(i, area) => {
+                            let area = area.translate(rect.min.to_vec2());
+                            if !ui.is_rect_visible(area) {
+                                continue;
+                            }
+                            let BlockKind::Image { path, size, alt } = &chapter.blocks[*i].kind
+                            else {
+                                continue;
+                            };
+                            visible.insert(path.clone());
+                            let texture = view.textures.entry(path.clone()).or_insert_with(|| {
+                                if size.0 == 0 {
+                                    return None;
+                                }
+                                let pixels =
+                                    crate::epub::picture(std::path::Path::new(&book_key), path)?;
+                                let image = egui::ColorImage::from_rgba_unmultiplied(
+                                    [pixels.width() as usize, pixels.height() as usize],
+                                    &pixels,
+                                );
+                                Some(ctx.load_texture(
+                                    "epub picture",
+                                    image,
+                                    egui::TextureOptions::LINEAR,
+                                ))
+                            });
+                            if let Some(texture) = texture {
+                                painter.image(
+                                    texture.id(),
+                                    area,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            } else {
+                                let label = if alt.is_empty() {
+                                    "Image unavailable"
+                                } else {
+                                    alt
+                                };
+                                let galley = painter.layout(
+                                    reorder_line_for_egui(label),
+                                    FontId::proportional(key.font_size),
+                                    palette.muted,
+                                    key.width,
+                                );
+                                painter.galley(
+                                    area.center() - galley.size() * 0.5,
+                                    galley,
+                                    palette.muted,
+                                );
+                            }
                         }
-                    }
-                    Decoration::Divider(y) => {
-                        let center = Pos2::new(rect.center().x, rect.top() + y);
-                        let half = (key.font_size * 2.0).min(rect.width() * 0.25);
-                        painter.line_segment(
-                            [center - Vec2::new(half, 0.0), center + Vec2::new(half, 0.0)],
-                            Stroke::new(1.0_f32, palette.muted),
-                        );
-                    }
-                    Decoration::Marker(line) => {
-                        let pos = rect.min + Vec2::new(line.x, line.y);
-                        if ui.is_rect_visible(Rect::from_min_size(pos, line.galley.size())) {
-                            painter.galley(pos, line.galley.clone(), palette.text);
+                        Decoration::CodePanel(panel) => {
+                            let panel = panel.translate(rect.min.to_vec2());
+                            if ui.is_rect_visible(panel) {
+                                painter.rect_filled(panel, 6.0, palette.panel_bg);
+                                painter.rect_stroke(
+                                    panel,
+                                    6.0,
+                                    Stroke::new(1.0_f32, palette.border),
+                                );
+                            }
+                        }
+                        Decoration::Divider(y) => {
+                            let center = Pos2::new(rect.center().x, rect.top() + y);
+                            let half = (key.font_size * 2.0).min(rect.width() * 0.25);
+                            painter.line_segment(
+                                [center - Vec2::new(half, 0.0), center + Vec2::new(half, 0.0)],
+                                Stroke::new(1.0_f32, palette.muted),
+                            );
+                        }
+                        Decoration::Marker(line) => {
+                            let pos = rect.min + Vec2::new(line.x, line.y);
+                            if ui.is_rect_visible(Rect::from_min_size(pos, line.galley.size())) {
+                                painter.galley(pos, line.galley.clone(), palette.text);
+                            }
                         }
                     }
                 }
+                let first = layout
+                    .lines
+                    .partition_point(|line| line.y + line.galley.size().y < viewport.min.y);
+                for line in layout.lines[first..]
+                    .iter()
+                    .take_while(|line| line.y <= viewport.max.y)
+                {
+                    painter.galley(
+                        rect.min + Vec2::new(line.x, line.y),
+                        line.galley.clone(),
+                        if layout.quiet {
+                            palette.muted
+                        } else {
+                            palette.text
+                        },
+                    );
+                }
+                rect
+            };
+            let rect = paint(&layout, left);
+            if let Some(other) = &view.paired {
+                paint(other, right);
             }
-            let first = layout
-                .lines
-                .partition_point(|line| line.y + line.galley.size().y < viewport.min.y);
-            for line in layout.lines[first..]
-                .iter()
-                .take_while(|line| line.y <= viewport.max.y)
-            {
-                ui.painter().galley(
-                    rect.min + Vec2::new(line.x, line.y),
-                    line.galley.clone(),
-                    palette.text,
-                );
-            }
+            view.textures.retain(|path, _| visible.contains(path));
             self.handle_selection_overlay(ctx, ui, page, rect, CropBounds::default(), palette);
         });
+        self.tabs[self.active_tab].epub_view.offset = output.state.offset.y;
         self.tabs[self.active_tab].epub_view.layout = Some(layout);
         let max_scroll = (output.content_size.y - output.inner_rect.height()).max(0.0);
         let fraction = if max_scroll < 0.5 {
@@ -234,12 +362,111 @@ fn layout_chapter(
     chapter: &Chapter,
     key: LayoutKey,
 ) -> (ChapterLayout, Vec<WordBox>) {
-    let mut y = key.font_size * 1.4;
-    let mut lines = Vec::new();
+    let (layout, _, words) = layout_columns(ctx, chapter, key, None, None);
+    (layout, words)
+}
+
+fn layout_columns(
+    ctx: &egui::Context,
+    chapter: &Chapter,
+    key: LayoutKey,
+    second: Option<LayoutKey>,
+    mapped: Option<&[Option<&str>]>,
+) -> (ChapterLayout, Option<ChapterLayout>, Vec<WordBox>) {
+    let mut original = ChapterLayout::new(key);
+    let mut paired = second.map(ChapterLayout::new);
     let mut words = Vec::new();
-    let mut decorations = Vec::new();
-    for block in &chapter.blocks {
-        let font = match block.kind {
+    let mut scratch = Vec::new();
+    for (i, block) in chapter.blocks.iter().enumerate() {
+        original.add(ctx, i, block, None, &mut words);
+        if let Some(other) = &mut paired {
+            scratch.clear();
+            other.quiet = mapped.is_none();
+            other.add(ctx, i, block, mapped.and_then(|m| m[i]), &mut scratch);
+            original.height = original.height.max(other.height);
+            other.height = original.height;
+        }
+    }
+    original.height += 12.0;
+    let height = original.height;
+    for word in &mut words {
+        word.x0 = (word.x0 / key.width).clamp(0.0, 1.0);
+        word.x1 = (word.x1 / key.width).clamp(0.0, 1.0);
+        word.y0 /= height;
+        word.y1 /= height;
+        for [x0, y0, x1, y1] in &mut word.continuations {
+            *x0 = (*x0 / key.width).clamp(0.0, 1.0);
+            *x1 = (*x1 / key.width).clamp(0.0, 1.0);
+            *y0 /= height;
+            *y1 /= height;
+        }
+    }
+    (original, paired, words)
+}
+
+impl ChapterLayout {
+    fn new(key: LayoutKey) -> Self {
+        Self {
+            key,
+            starts: vec![],
+            quiet: false,
+            lines: vec![],
+            decorations: vec![],
+            height: key.font_size * 1.4,
+        }
+    }
+    fn add(
+        &mut self,
+        ctx: &egui::Context,
+        index: usize,
+        block: &crate::epub::Block,
+        translation: Option<&str>,
+        words: &mut Vec<WordBox>,
+    ) {
+        let key = self.key;
+        let mut y = self.height;
+        self.starts.push(y);
+        let lines = &mut self.lines;
+        let decorations = &mut self.decorations;
+        let font = match &block.kind {
+            BlockKind::Image { size, alt, .. } => {
+                let (w, h) = (size.0 as f32, size.1 as f32);
+                let scale = (key.width / w.max(1.0)).min(1.0);
+                let height = if h == 0.0 {
+                    ctx.fonts(|fonts| {
+                        fonts
+                            .layout(
+                                reorder_line_for_egui(alt),
+                                FontId::proportional(key.font_size),
+                                Color32::PLACEHOLDER,
+                                key.width,
+                            )
+                            .size()
+                            .y
+                    })
+                    .max(key.font_size * 2.0)
+                } else {
+                    h * scale
+                };
+                let width = if w == 0.0 { key.width } else { w * scale };
+                let rect = Rect::from_center_size(
+                    Pos2::new(key.width / 2.0, y + height / 2.0),
+                    Vec2::new(width, height),
+                );
+                decorations.push(Decoration::Picture(index, rect));
+                for text in block.text.split_whitespace() {
+                    words.push(WordBox {
+                        text: text.into(),
+                        x0: rect.left(),
+                        x1: rect.right(),
+                        y0: y,
+                        y1: y + height,
+                        continuations: Vec::new(),
+                    });
+                }
+                self.height = y + height + key.font_size * 0.5;
+                return;
+            }
             BlockKind::Heading(level) => {
                 let scale = match level {
                     1 => 1.75,
@@ -252,7 +479,7 @@ fn layout_chapter(
                 }
                 FontId::proportional(key.font_size * scale)
             }
-            BlockKind::Paragraph => FontId::proportional(key.font_size),
+            BlockKind::Paragraph | BlockKind::Quote => FontId::proportional(key.font_size),
             BlockKind::Preformatted => FontId::new(key.font_size * 0.88, code_font_family()),
             BlockKind::Ornament => {
                 let center_y = y + key.font_size * 0.45;
@@ -268,15 +495,16 @@ fn layout_chapter(
                         continuations: Vec::new(),
                     });
                 }
-                y += key.font_size;
-                continue;
+                self.height = y + key.font_size;
+                return;
             }
         };
         let preserve = block.kind == BlockKind::Preformatted;
         let rtl = !preserve
-            && block
-                .rtl
-                .unwrap_or_else(|| block.text.chars().any(is_persian_arabic));
+            && (translation.is_some()
+                || block
+                    .rtl
+                    .unwrap_or_else(|| block.text.chars().any(is_persian_arabic)));
         let code_padding = if preserve { font.size * 0.7 } else { 0.0 };
         let panel_top = y;
         y += code_padding;
@@ -288,7 +516,11 @@ fn layout_chapter(
             key.line_spacing
         };
         let line_height = (spacing * font.size).max(row_height);
-        let mut list_indent = 0.0;
+        let mut list_indent = if block.kind == BlockKind::Quote {
+            key.font_size.min(key.width * 0.2)
+        } else {
+            0.0
+        };
         if let Some(item) = block.list {
             let depth_indent =
                 ((item.depth - 1) as f32 * key.font_size * 0.95).min(key.width * 0.12);
@@ -314,11 +546,11 @@ fn layout_chapter(
         }
         let content_start = code_padding + if rtl { 0.0 } else { list_indent };
         let content_width = (key.width - list_indent - 2.0 * code_padding).max(1.0);
-        for source in block.text.split('\n') {
+        for source in translation.unwrap_or(&block.text).split('\n') {
             if preserve {
                 let line = code_line(
                     ctx,
-                    &mut words,
+                    words,
                     source,
                     &font,
                     line_height,
@@ -356,7 +588,7 @@ fn layout_chapter(
                 if !tokens.is_empty() && token_width + width > content_width {
                     let line = visual_line(
                         ctx,
-                        &mut words,
+                        words,
                         &tokens,
                         &font,
                         rtl,
@@ -389,7 +621,7 @@ fn layout_chapter(
             if !tokens.is_empty() {
                 lines.push(visual_line(
                     ctx,
-                    &mut words,
+                    words,
                     &tokens,
                     &font,
                     rtl,
@@ -414,29 +646,8 @@ fn layout_chapter(
             )));
         }
         y += key.font_size * if block.list.is_some() { 0.3 } else { 0.78 };
+        self.height = y;
     }
-    let height = y + 12.0;
-    for word in &mut words {
-        word.x0 = (word.x0 / key.width).clamp(0.0, 1.0);
-        word.x1 = (word.x1 / key.width).clamp(0.0, 1.0);
-        word.y0 /= height;
-        word.y1 /= height;
-        for [x0, y0, x1, y1] in &mut word.continuations {
-            *x0 = (*x0 / key.width).clamp(0.0, 1.0);
-            *x1 = (*x1 / key.width).clamp(0.0, 1.0);
-            *y0 /= height;
-            *y1 /= height;
-        }
-    }
-    (
-        ChapterLayout {
-            key,
-            lines,
-            decorations,
-            height,
-        },
-        words,
-    )
 }
 
 fn code_line(
@@ -568,6 +779,123 @@ fn visual_line(
 mod tests {
     use super::*;
     use crate::epub::{Block, ListItem};
+
+    #[test]
+    fn picture_spread_keeps_indices_alignment_and_drops_offscreen_textures() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.epub");
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, xml) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfile full-path="book.opf"/></container>"#,
+            ),
+            (
+                "book.opf",
+                r#"<package><manifest><item id="a" href="a.xhtml" media-type="application/xhtml+xml"/><item id="b" href="b.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>"#,
+            ),
+            ("a.xhtml", r#"<svg><image xlink:href="one.png"/></svg>"#),
+            (
+                "b.xhtml",
+                r#"<body><h1>Title</h1><figure><img src="one.png" alt="red dot"/><figcaption>Caption</figcaption></figure><img src="%2e%2e/bad" alt="missing"/><blockquote><p>Quote</p></blockquote><pre>one
+
+two</pre><p>Last</p></body>"#,
+            ),
+        ] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        }
+        zip.start_file("one.png", SimpleFileOptions::default())
+            .unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(24, 12, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        zip.write_all(png.get_ref()).unwrap();
+        zip.finish().unwrap();
+        let book = crate::epub::open(&path).unwrap();
+        assert_eq!(book.chapters.len(), 1);
+        let chapter = &book.chapters[0];
+        assert_eq!(chapter.blocks[5].kind, BlockKind::Quote);
+        assert!(chapter.translations("ناقص").is_none());
+        let saved = "عنوان\n\nتصویر\n\nنقل قول\n\none\n\ntwo\n\nپایان";
+        assert_eq!(chapter.translations(saved).unwrap()[3], Some("تصویر"));
+        assert!(chapter
+            .translations(&saved.replace("one", "changed"))
+            .is_none());
+        let ctx = egui::Context::default();
+        let mut app =
+            SmartPdfReaderApp::with_state(&ctx, Default::default(), dir.path().join("state.json"));
+        let key = path.to_string_lossy().into_owned();
+        app.tabs[0].current_book = Some(path);
+        app.tabs[0].epub = Some(Arc::new(book));
+        app.state.books.entry(key.clone()).or_default();
+        let palette = app.current_eye_profile().tone.palette();
+        let frame = |app: &mut SmartPdfReaderApp, h, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(940.0, h))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .show(ctx, |ui| app.draw_bilingual(ctx, ui, palette));
+                },
+            )
+        };
+        let output = frame(&mut app, 700.0, vec![]);
+        assert!(app.tabs[0].epub_view.paired.as_ref().unwrap().quiet);
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="missing"))
+                .count(),
+            2
+        );
+        app.state
+            .books
+            .get_mut(&key)
+            .unwrap()
+            .translations
+            .insert(1, saved.into());
+        app.state.persian_left = true;
+        let output = frame(&mut app, 700.0, vec![]);
+        let title = reorder_line_for_egui("عنوان");
+        assert!(output.shapes.iter().any(
+            |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==title && t.pos.x<470.0)
+        ));
+        let view = &app.tabs[0].epub_view;
+        assert_eq!(
+            view.layout.as_ref().unwrap().starts,
+            view.paired.as_ref().unwrap().starts
+        );
+        assert_eq!(view.textures["one.png"].as_ref().unwrap().size(), [24, 12]);
+        assert_eq!(app.tabs[0].word_cache[&1][8].text, "Last");
+        frame(&mut app, 145.0, vec![]);
+        for x in [230.0, 710.0] {
+            let before = app.tabs[0].epub_view.offset;
+            frame(
+                &mut app,
+                145.0,
+                vec![
+                    egui::Event::PointerMoved(Pos2::new(x, 100.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, -8.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+            assert!(app.tabs[0].epub_view.offset > before);
+        }
+        app.tabs[0].epub_view.pending_fraction = Some(1.0);
+        frame(&mut app, 145.0, vec![]);
+        assert!(!app.tabs[0].epub_view.textures.contains_key("one.png"));
+    }
 
     #[test]
     fn narrow_bilingual_pane_wraps_code_and_keeps_one_logical_word() {

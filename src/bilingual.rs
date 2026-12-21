@@ -18,6 +18,120 @@ fn split_rects(area: Rect, fraction: f32) -> (Rect, Rect, Rect) {
     )
 }
 
+pub(super) struct PdfFigures {
+    texture: egui::TextureId,
+    pub(super) strips: Vec<(usize, Rect)>,
+}
+
+// Use Poppler's crop-box word positions and the same raster as the canvas.
+// Keep full-width strips: diagram labels and vector strokes often extend beyond
+// the embedded bitmap. The index is the paragraph following the strip.
+fn pdf_strips(
+    raw: &crate::RawRenderedPage,
+    words: &[crate::WordBox],
+    source: &str,
+) -> Vec<(usize, Rect)> {
+    if words.is_empty() || source.trim().is_empty() {
+        return vec![];
+    }
+    let crop = raw.crop;
+    let y = |v: f32| ((v - crop.y0) / (crop.y1 - crop.y0)).clamp(0.0, 1.0);
+    let mut sorted: Vec<_> = words.iter().collect();
+    sorted.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+    let mut rows: Vec<Vec<&crate::WordBox>> = Vec::new();
+    for word in sorted {
+        if let Some(line) = rows
+            .last_mut()
+            .filter(|l| word.y0 < (l[0].y0 + l[0].y1) * 0.5)
+        {
+            line.push(word);
+        } else {
+            rows.push(vec![word]);
+        }
+    }
+    let paragraphs: Vec<_> = source.split("\n\n").collect();
+    let mut barriers = vec![(0.0, 0.0, None)];
+    let mut columns = 0;
+    for line in &mut rows {
+        line.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        let separated = line.windows(2).any(|p| p[1].x0 - p[0].x1 > 0.09);
+        if separated {
+            columns += 1;
+        }
+        let caption = line.len() > 1
+            && matches!(line[0].text.as_str(), "Figure" | "Fig.")
+            && line[1].text.starts_with(|c: char| c.is_ascii_digit());
+        if caption || (!separated && line.len() >= 7) {
+            let top = y(line[0].y0);
+            let bottom = y(line.iter().map(|w| w.y1).fold(0.0, f32::max));
+            let prefix = line
+                .iter()
+                .take(if caption { 2 } else { 3 })
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let index = paragraphs
+                .iter()
+                .position(|p| p.lines().any(|l| l.trim_start().starts_with(&prefix)));
+            barriers.push((top, bottom, index.map(|i| (i, caption))));
+        }
+    }
+    let full = vec![(0, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)))];
+    if columns >= 4 && !barriers.iter().any(|b| matches!(b.2, Some((_, true)))) {
+        return full;
+    }
+    barriers.push((1.0, 1.0, None));
+    let mut strips = vec![];
+    for pair in barriers.windows(2) {
+        let top = pair[0].1;
+        let bottom = pair[1].0;
+        if bottom - top < 0.045 {
+            continue;
+        }
+        let start = (top * raw.height as f32).ceil() as usize;
+        let end = (bottom * raw.height as f32) as usize;
+        // Ignore white margins and short lines. Ink on rows without any
+        // selectable words also catches drawings with no caption.
+        let mut ink = 0;
+        for row in start..end {
+            let fraction = row as f32 / raw.height as f32;
+            if words
+                .iter()
+                .any(|w| fraction >= y(w.y0) - 0.002 && fraction <= y(w.y1) + 0.002)
+            {
+                continue;
+            }
+            if raw.rgba[row * raw.width * 4..(row + 1) * raw.width * 4]
+                .chunks_exact(4)
+                .any(|p| p[..3].iter().any(|c| *c < 210))
+            {
+                ink += 1;
+                if ink >= 5 {
+                    break;
+                }
+            }
+        }
+        if ink < 5 {
+            continue;
+        }
+        let index = match (pair[0].2, pair[1].2) {
+            (_, Some((i, true))) => i,
+            (Some((i, true)), _) => i + 1,
+            (_, Some((i, false))) => i,
+            _ if bottom == 1.0 => paragraphs.len(),
+            _ => return full,
+        };
+        strips.push((
+            index,
+            Rect::from_min_max(Pos2::new(0.0, top), Pos2::new(1.0, bottom)),
+        ));
+    }
+    if strips.windows(2).any(|p| p[0].0 > p[1].0) {
+        return full;
+    }
+    strips
+}
+
 impl SmartPdfReaderApp {
     pub(super) fn draw_bilingual(
         &mut self,
@@ -48,6 +162,41 @@ impl SmartPdfReaderApp {
         let (left, right, handle) = split_rects(area, tab.bilingual_fraction);
         let id = tab.document_id;
         ui.allocate_rect(area, Sense::hover());
+        let color = if response.hovered() || response.dragged() {
+            palette.accent
+        } else {
+            palette.border
+        };
+        ui.painter().vline(
+            handle.center().x,
+            handle.y_range(),
+            egui::Stroke::new(1.0_f32, color),
+        );
+        let (left, right) = if self.state.persian_left {
+            (right, left)
+        } else {
+            (left, right)
+        };
+        let paired = tab
+            .epub
+            .as_ref()
+            .and_then(|book| book.chapter(tab.page))
+            .is_some_and(|chapter| {
+                tab.current_book
+                    .as_ref()
+                    .and_then(|path| self.state.books.get(path.to_string_lossy().as_ref()))
+                    .and_then(|book| book.translations.get(&tab.page))
+                    .is_none_or(|text| tab.epub_view.can_pair(tab.page, chapter, text))
+            });
+        if paired {
+            let mut spread = ui.new_child(UiBuilder::new().id_salt(("spread", id)).max_rect(area));
+            spread.horizontal(|ui| {
+                ui.menu_button("Persian", |ui| self.translation_controls(ctx, ui));
+                self.swap_button(ui);
+            });
+            self.draw_columns(ctx, &mut spread, palette, Some((left, right)));
+            return;
+        }
         let mut original = ui.new_child(
             UiBuilder::new()
                 .id_salt(("split-original", id))
@@ -63,16 +212,6 @@ impl SmartPdfReaderApp {
         );
         translation.set_clip_rect(clip.intersect(right));
         ui.painter().rect_filled(right, 0.0, palette.panel_bg);
-        let color = if response.hovered() || response.dragged() {
-            palette.accent
-        } else {
-            palette.border
-        };
-        ui.painter().vline(
-            handle.center().x,
-            handle.y_range(),
-            egui::Stroke::new(1.0_f32, color),
-        );
         egui::Frame::none()
             .inner_margin(12.0)
             .show(&mut translation, |ui| {
@@ -80,9 +219,16 @@ impl SmartPdfReaderApp {
             });
     }
 
-    fn draw_persian_pane(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: ThemePalette) {
+    fn swap_button(&mut self, ui: &mut egui::Ui) {
+        if ui.small_button("Swap sides").clicked() {
+            self.state.persian_left = !self.state.persian_left;
+            self.save_state();
+        }
+    }
+
+    fn translation_controls(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         let tab = &self.tabs[self.active_tab];
-        let (page, document_id) = (tab.page, tab.document_id);
+        let page = tab.page;
         let chapter = tab.epub.is_some();
         let key = self.current_key_str();
         let cached = key
@@ -154,11 +300,44 @@ impl SmartPdfReaderApp {
             });
         });
         ui.separator();
+    }
+
+    fn draw_persian_pane(&mut self, ctx: &egui::Context, ui: &mut egui::Ui, palette: ThemePalette) {
+        self.swap_button(ui);
+        self.translation_controls(ctx, ui);
+        let tab = &self.tabs[self.active_tab];
+        let page = tab.page;
+        let width = tab.desired_render_width;
+        let pdf = if tab.epub.is_none() && !self.page_is_scanned() && !tab.page_text.is_empty() {
+            let profile = self.current_eye_profile();
+            self.get_or_build_texture(ctx, page, width, profile)
+                .and_then(|(id, _)| {
+                    let tab = &mut self.tabs[self.active_tab];
+                    let (_, raw) = tab
+                        .raw_cache
+                        .iter()
+                        .filter(|((p, _), _)| *p == page)
+                        .min_by_key(|((_, w), _)| w.abs_diff(width))?;
+                    if tab.pdf_figures.as_ref().is_none_or(|f| f.texture != id) {
+                        let strips = pdf_strips(raw, tab.word_cache.get(&page)?, &tab.page_text);
+                        tab.pdf_figures = Some(PdfFigures {
+                            texture: id,
+                            strips,
+                        });
+                    }
+                    Some((id, raw.height as f32 / raw.width as f32))
+                })
+        } else {
+            None
+        };
+        let tab = &self.tabs[self.active_tab];
+        let (page, document_id) = (tab.page, tab.document_id);
+        let key = self.current_key_str();
         let cached = key
             .as_ref()
             .and_then(|key| self.state.books.get(key))
             .and_then(|book| book.translations.get(&page));
-        if let Some(text) = cached {
+        if let Some(text) = cached.or_else(|| pdf.as_ref().map(|_| &tab.page_text)) {
             let size = self.state.persian_font_size.clamp(14.0, 26.0);
             let spacing = self.state.persian_line_spacing.clamp(1.2, 2.1);
             egui::ScrollArea::vertical()
@@ -168,17 +347,40 @@ impl SmartPdfReaderApp {
                     ui.set_min_width(width);
                     ui.spacing_mut().item_spacing.y = size * (spacing - 1.0);
                     let max_chars = (width / (size * 0.63)).floor() as usize;
-                    for (rtl, line) in persian_bidi::format_persian_for_egui(text, max_chars) {
-                        if line.is_empty() {
+                    let parts: Vec<_> = text.split("\n\n").collect();
+                    let aligned = parts.len() == tab.page_text.split("\n\n").count();
+                    for i in 0..=parts.len() {
+                        if let (Some((id, aspect)), Some(figures)) = (&pdf, &tab.pdf_figures) {
+                            for (index, uv) in &figures.strips {
+                                if i == if aligned { *index } else { 0 } {
+                                    let (area, _) = ui.allocate_exact_size(
+                                        egui::vec2(width, width * aspect * uv.height()),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().image(*id, area, *uv, egui::Color32::WHITE);
+                                }
+                            }
+                        }
+                        let Some(part) = parts.get(i) else { break };
+                        if i > 0 {
                             ui.add_space(size * 0.55);
-                        } else {
+                        }
+                        for (rtl, line) in persian_bidi::format_persian_for_egui(part, max_chars) {
                             let alignment = if rtl {
                                 egui::Align::Max
                             } else {
                                 egui::Align::Min
                             };
                             ui.with_layout(egui::Layout::top_down(alignment), |ui| {
-                                ui.add(egui::Label::new(RichText::new(line).size(size)).wrap());
+                                let color = if cached.is_some() {
+                                    palette.text
+                                } else {
+                                    palette.muted
+                                };
+                                ui.add(
+                                    egui::Label::new(RichText::new(line).size(size).color(color))
+                                        .wrap(),
+                                );
                             });
                         }
                     }
@@ -202,6 +404,52 @@ impl SmartPdfReaderApp {
 mod tests {
     use super::*;
     use eframe::egui::Vec2;
+
+    #[test]
+    fn pdf_preserves_ink_between_paragraphs_and_caption_in_crop_coordinates() {
+        let mut raw = crate::RawRenderedPage {
+            width: 100,
+            height: 200,
+            rgba: vec![255; 100 * 200 * 4],
+            crop: crate::CropBounds {
+                x0: 0.0,
+                x1: 1.0,
+                y0: 0.1,
+                y1: 0.9,
+            },
+        };
+        let mut words = Vec::new();
+        for (y, line) in [
+            (0.18, "A line of text with seven words"),
+            (0.50, "Figure 2-1"),
+            (0.54, "The last line also has seven words"),
+        ] {
+            for (i, word) in line.split_whitespace().enumerate() {
+                let x = i as f32 * 0.1;
+                words.push(crate::WordBox {
+                    text: word.into(),
+                    x0: x,
+                    x1: x + 0.09,
+                    y0: y,
+                    y1: y + 0.04,
+                    continuations: vec![],
+                });
+            }
+        }
+        let source =
+            "A line of text with seven words\n\nFigure 2-1\n\nThe last line also has seven words";
+        assert!(pdf_strips(&raw, &words, source).is_empty());
+        for row in 45..90 {
+            raw.rgba[row * 400 + 80] = 0;
+        }
+        let strips = pdf_strips(&raw, &words, source);
+        assert_eq!(strips.len(), 1);
+        assert_eq!(strips[0].0, 1);
+        assert!((strips[0].1.top() - 0.15).abs() < 0.001);
+        assert!((strips[0].1.bottom() - 0.5).abs() < 0.001);
+        words.retain(|w| w.y0 != 0.50);
+        assert_eq!(pdf_strips(&raw, &words, source)[0].0, 2);
+    }
 
     #[test]
     fn pane_rectangles_share_the_available_space_and_clamp_the_divider() {

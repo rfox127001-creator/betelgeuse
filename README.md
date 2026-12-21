@@ -24,7 +24,7 @@ No Electron. No WebView. No Node.js. Just a single native Rust binary (`eframe`/
   - Pure-Rust ZIP + XHTML chapter parsing with adjustable typography, wrapped code blocks, TOC hierarchy, highlights, and bookmarks.
 - **Built-In Persian RTL Translation & Study Workspace:**
   - Pure-Rust Persian contextual shaper and RTL BiDi renderer with embedded **Vazirmatn** font.
-  - **50/50 Bilingual Split View** synced to your active page or chapter.
+  - **Bilingual view** with a draggable divider and a saved choice of which side shows Persian.
   - Works with any AI server that has the OpenAI chat API: Ollama, LM Studio, llama.cpp, vLLM and Jan on your computer or home network, or Gemini, OpenRouter, Groq, DeepSeek, Mistral, OpenAI and Claude over the internet.
   - **LibreTranslate** works offline without an AI model. Betelgeuse starts it when needed, repairs broken PDF lines, and keeps code unchanged.
   - **Small offline AI model** (optional): choose a translation model file and Betelgeuse starts and stops it by itself. No internet, account or AI program is needed.
@@ -87,6 +87,27 @@ In **AI Setup → Glossary**, enter one translation per line, such as `container
 Press **Test Translation** to check your choice. The API key is stored in Betelgeuse's settings file on your computer and is left out of backups.
 
 Press **Translate** in the toolbar to see the page in Persian beside the original. To translate a whole book, press **Translate whole book**. If you change to a better engine later, tick **Replace translations made by another engine**.
+
+### Read the two versions together
+
+The original opens on the left. Choose **Swap sides** to put Persian on the left. Drag the divider to change the widths. Double-click it to make them equal again.
+
+In an EPUB, scroll over either side. Each heading, paragraph, list item, quote, code block and picture starts at the same height on both sides. Use the reader’s text size and line spacing controls for both columns. Code stays in its original language. While a chapter is being translated, the Persian side shows the original in a quieter colour. Open **Persian** above the columns for translation controls.
+
+The reader loads visible PNG and JPEG pictures from the book, including those inside SVG wrappers. Pictures shrink to fit. Missing or unsupported pictures show their alternative text. Captions stay in reading order. Older translations open as plain text if the paragraph breaks or code do not match the chapter.
+
+For a PDF with selectable text, the Persian side follows the current page. The reader looks for drawings and photos between lines of text and near figure captions. It keeps a full-width slice or the whole page when the layout looks complicated. Pictures can include nearby text or be missed. If paragraph counts differ, the pictures appear above the translation. PDF columns and unmatched older translations scroll independently.
+
+### Preview without opening a window
+
+Run this from the project folder with a local book path and a 1-based chapter or page number.
+
+```sh
+READER_BOOK="book.epub" READER_PAGE=2 READER_PNG="target/preview.png" \
+  CARGO_NET_OFFLINE=true cargo test -j 3 spread_preview -- --ignored
+```
+
+The preview uses the original text on both sides unless you set `READER_TEXT` to a UTF-8 file with the Persian text for that page. For EPUB, separate paragraphs with a blank line, include code exactly as printed and omit image descriptions and decorative dividers. The preview uses a simple software renderer. It does not start a translator or read your saved settings.
 
 ## Listen to a Book in Persian
 

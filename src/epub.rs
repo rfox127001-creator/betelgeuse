@@ -14,12 +14,18 @@ const MAX_ENTRY_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_BOOK_TEXT_BYTES: usize = 48 * 1024 * 1024;
 const MAX_BOOK_CSS_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlockKind {
     Heading(u8),
     Paragraph,
     Preformatted,
     Ornament,
+    Quote,
+    Image {
+        path: String,
+        size: (u32, u32),
+        alt: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,20 +64,65 @@ pub struct EpubBook {
     pub total_words: usize,
 }
 
+impl Chapter {
+    // Older engines also translated img alt text. Accept only complete mappings,
+    // checking literal code (which can itself contain blank lines) as an anchor.
+    pub fn translations<'a>(&self, saved: &'a str) -> Option<Vec<Option<&'a str>>> {
+        for legacy in [false, true] {
+            let mut rest = saved;
+            let mut mapped = Vec::new();
+            for block in &self.blocks {
+                let mut translation = None;
+                match block.kind {
+                    BlockKind::Ornament => {}
+                    BlockKind::Image { .. } if !legacy || block.text.is_empty() => {}
+                    BlockKind::Preformatted => {
+                        let Some(after) = rest.strip_prefix(&block.text) else {
+                            break;
+                        };
+                        rest = after;
+                    }
+                    _ => {
+                        let part = rest.split("\n\n").next()?;
+                        if part.trim().is_empty() {
+                            break;
+                        }
+                        translation = Some(part);
+                        rest = &rest[part.len()..];
+                    }
+                }
+                if (translation.is_some() || block.kind == BlockKind::Preformatted)
+                    && !rest.is_empty()
+                {
+                    let Some(after) = rest.strip_prefix("\n\n") else {
+                        break;
+                    };
+                    rest = after;
+                }
+                mapped.push(translation);
+            }
+            if mapped.len() == self.blocks.len() && rest.is_empty() {
+                return Some(mapped);
+            }
+        }
+        None
+    }
+}
+
 impl EpubBook {
     pub fn chapter(&self, page: usize) -> Option<&Chapter> {
         self.chapters.get(page.checked_sub(1)?)
     }
 
     pub fn search(&self, query: &str) -> Vec<usize> {
-        let query = query.trim().to_lowercase();
+        let query = normalize(&query.to_lowercase());
         if query.is_empty() {
             return Vec::new();
         }
         self.chapters
             .iter()
             .enumerate()
-            .filter(|(_, chapter)| chapter.text.to_lowercase().contains(&query))
+            .filter(|(_, chapter)| normalize(&chapter.text.to_lowercase()).contains(&query))
             .map(|(index, _)| index + 1)
             .collect()
     }
@@ -130,6 +181,40 @@ fn read_entry<R: Read + Seek>(archive: &mut ZipArchive<R>, name: &str) -> Result
         return Err(format!("EPUB entry {name} exceeds the size limit."));
     }
     Ok(bytes)
+}
+
+// Probe only a bounded header for reflow. Pixels are decoded on first display.
+fn picture_size<R: Read + Seek>(archive: &mut ZipArchive<R>, path: &str) -> Option<(u32, u32)> {
+    let file = archive.by_name(path).ok()?;
+    if file.size() > MAX_ENTRY_BYTES {
+        return None;
+    }
+    let mut header = Vec::new();
+    file.take(65536).read_to_end(&mut header).ok()?;
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(header))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    (w > 0 && h > 0 && w <= 8192 && h <= 8192 && w * h <= 12_000_000).then_some((w, h))
+}
+
+pub fn picture(book: &Path, path: &str) -> Option<image::RgbaImage> {
+    let bytes = read_entry(&mut open_archive(book).ok()?, path).ok()?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?;
+    Some(if image.width().max(image.height()) > 2048 {
+        image.thumbnail(2048, 2048).to_rgba8()
+    } else {
+        image.to_rgba8()
+    })
 }
 
 fn read_package<R: Read + Seek>(archive: &mut ZipArchive<R>) -> Result<Package, String> {
@@ -251,6 +336,8 @@ fn load_spine<R: Read + Seek>(
         .map(|item| item.path.as_str())
         .collect();
     let mut styles_cache = HashMap::new();
+    let mut pending = Vec::new();
+    let mut sizes = HashMap::new();
     for id in package.spine {
         let Some(item) = package.items.get(&id) else {
             continue;
@@ -266,7 +353,7 @@ fn load_spine<R: Read + Seek>(
         if text_bytes > MAX_BOOK_TEXT_BYTES {
             return Err("The EPUB text exceeds the book size limit.".to_owned());
         }
-        let blocks = parse_xhtml(&source, |href, classes| {
+        let mut blocks = parse_xhtml(&source, &item.path, |href, classes| {
             let Some(path) =
                 resolve_href(&item.path, href).filter(|p| stylesheets.contains(p.as_str()))
             else {
@@ -288,8 +375,21 @@ fn load_spine<R: Read + Seek>(
             classes.extend(code_classes.iter().cloned());
         })
         .map_err(|err| format!("EPUB chapter {}: {err}", item.path))?;
-        if blocks.is_empty() {
+        for block in &mut blocks {
+            if let BlockKind::Image { path, size, .. } = &mut block.kind {
+                *size = *sizes
+                    .entry(path.clone())
+                    .or_insert_with(|| picture_size(archive, path).unwrap_or_default());
+            }
+        }
+        // Pages with no legacy words used to be skipped. Keep spine numbering stable.
+        if blocks.iter().all(|b| b.text.is_empty()) {
+            pending.extend(blocks);
             continue;
+        }
+        if !pending.is_empty() {
+            pending.append(&mut blocks);
+            blocks = std::mem::take(&mut pending);
         }
         let page = book.chapters.len() + 1;
         let navigation = labels.get(&item.path);
@@ -304,6 +404,7 @@ fn load_spine<R: Read + Seek>(
             .unwrap_or_else(|| format!("Chapter {page}"));
         let text = blocks
             .iter()
+            .filter(|b| !b.text.is_empty())
             .map(|b| b.text.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
@@ -320,6 +421,23 @@ fn load_spine<R: Read + Seek>(
             page,
             depth: navigation.map_or(0, |label| label.depth),
         });
+    }
+    if !pending.is_empty() {
+        if let Some(last) = book.chapters.last_mut() {
+            last.blocks.extend(pending);
+        } else {
+            book.chapters.push(Chapter {
+                blocks: pending,
+                text: String::new(),
+                word_count: 0,
+                words_before: 0,
+            });
+            book.toc.push(TocEntry {
+                title: book.title.clone(),
+                page: 1,
+                depth: 0,
+            });
+        }
     }
     if book.chapters.is_empty() {
         return Err("This EPUB has no readable XHTML chapters in its spine.".to_owned());
@@ -484,11 +602,13 @@ fn monospace_classes(css: &str) -> HashSet<String> {
 
 fn parse_xhtml(
     xml: &[u8],
+    base: &str,
     mut load_stylesheet: impl FnMut(&str, &mut HashSet<String>),
 ) -> Result<Vec<Block>, String> {
     let mut blocks = Vec::new();
     let mut stack = Vec::new();
     let mut skipped = 0;
+    let mut svg = 0usize;
     let mut kind = BlockKind::Paragraph;
     let mut text = String::new();
     let mut direction = None;
@@ -540,13 +660,14 @@ fn parse_xhtml(
                 }
             }
             let ignore = skipped > 0
-                || matches!(
-                    tag.as_str(),
-                    "head" | "script" | "style" | "svg" | "template"
-                )
+                || matches!(tag.as_str(), "head" | "script" | "style" | "template")
                 || attr(&attrs, "hidden").is_some()
                 || attr(&attrs, "aria-hidden") == Some("true");
+            if !ignore && tag == "svg" {
+                svg += 1;
+            }
             let block = match tag.as_str() {
+                "blockquote" => Some(BlockKind::Quote),
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                     Some(BlockKind::Heading(tag.as_bytes()[1] - b'0'))
                 }
@@ -561,8 +682,9 @@ fn parse_xhtml(
                 {
                     Some(BlockKind::Preformatted)
                 }
-                "p" | "div" | "li" | "blockquote" | "section" | "article" | "tr" | "figcaption"
-                | "dd" | "dt" | "body" | "hr" => Some(BlockKind::Paragraph),
+                "p" | "div" if kind == BlockKind::Quote => Some(BlockKind::Quote),
+                "p" | "div" | "li" | "section" | "article" | "tr" | "figcaption" | "dd" | "dt"
+                | "body" | "hr" => Some(BlockKind::Paragraph),
                 _ => None,
             };
             let next_dir = match attr(&attrs, "dir") {
@@ -571,13 +693,19 @@ fn parse_xhtml(
                 Some("auto") => None,
                 _ => direction,
             };
-            stack.push((ignore, block.is_some(), kind, direction));
+            stack.push((ignore, block.is_some(), kind.clone(), direction));
             if ignore {
                 skipped += 1;
             } else if let Some(block) = block {
                 // Preserve indentation and line structure for nested code markup.
                 if kind != BlockKind::Preformatted {
-                    flush(&mut blocks, &mut text, kind, direction, items.last_mut());
+                    flush(
+                        &mut blocks,
+                        &mut text,
+                        kind.clone(),
+                        direction,
+                        items.last_mut(),
+                    );
                     kind = block;
                 }
                 if tag == "li" {
@@ -612,12 +740,40 @@ fn parse_xhtml(
                         '\u{2028}'
                     }),
                     "td" | "th" => text.push(' '),
-                    "img" => {
-                        if let Some(alt) = attr(&attrs, "alt") {
-                            text.push(' ');
-                            text.push_str(alt);
-                            text.push(' ');
-                        }
+                    "img" | "image" => {
+                        flush(
+                            &mut blocks,
+                            &mut text,
+                            kind.clone(),
+                            direction,
+                            items.last_mut(),
+                        );
+                        let href =
+                            attr(&attrs, if tag == "img" { "src" } else { "href" }).unwrap_or("");
+                        let path = resolve_href(base, href)
+                            .filter(|_| !href.is_empty())
+                            .unwrap_or_default();
+                        let alt = attr(&attrs, "alt")
+                            .or_else(|| attr(&attrs, "aria-label"))
+                            .or_else(|| attr(&attrs, "title"))
+                            .map(normalize)
+                            .unwrap_or_default();
+                        // Only img alt words occupied selection indices in older readers.
+                        let legacy = if tag == "img" && svg == 0 {
+                            attr(&attrs, "alt").map(normalize).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        blocks.push(Block {
+                            kind: BlockKind::Image {
+                                path,
+                                size: (0, 0),
+                                alt,
+                            },
+                            text: legacy,
+                            rtl: direction,
+                            list: None,
+                        });
                     }
                     _ => {}
                 }
@@ -628,11 +784,18 @@ fn parse_xhtml(
                 if ignore {
                     skipped -= 1;
                 } else if boundary && previous_kind != BlockKind::Preformatted {
-                    flush(&mut blocks, &mut text, kind, direction, items.last_mut());
+                    flush(
+                        &mut blocks,
+                        &mut text,
+                        kind.clone(),
+                        direction,
+                        items.last_mut(),
+                    );
                     kind = previous_kind;
                 }
                 if !ignore {
                     match tag.as_str() {
+                        "svg" => svg = svg.saturating_sub(1),
                         "li" => {
                             items.pop();
                         }
@@ -645,7 +808,7 @@ fn parse_xhtml(
                 direction = previous_dir;
             }
         }
-        Xml::Text(value) if skipped == 0 => text.push_str(&value),
+        Xml::Text(value) if skipped == 0 && svg == 0 => text.push_str(&value),
         _ => {}
     })?;
     flush(&mut blocks, &mut text, kind, direction, items.last_mut());

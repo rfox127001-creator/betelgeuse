@@ -146,6 +146,7 @@ pub struct AppState {
     #[serde(default = "default_true")]
     pub continuous_scroll: bool,
     pub two_page: bool,
+    pub persian_left: bool,
     pub auto_schedule: AutoSchedule,
     pub epub_font_size: f32,
     pub epub_line_spacing: f32,
@@ -184,6 +185,7 @@ impl Default for AppState {
             eye_rest_20_20: false,
             continuous_scroll: true,
             two_page: false,
+            persian_left: false,
             auto_schedule: AutoSchedule::default(),
             epub_font_size: 19.0,
             epub_line_spacing: 1.45,

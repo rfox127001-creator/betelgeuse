@@ -928,3 +928,139 @@ fn the_next_page_is_prepared_once_the_queue_of_this_page_has_closed() {
     test.app.prepare_next_page(&test.ctx);
     assert!(test.app.translation_queue.is_none());
 }
+
+#[test]
+#[ignore = "Set READER_BOOK, READER_PAGE and optionally READER_PNG"]
+fn spread_preview() {
+    let path = PathBuf::from(std::env::var_os("READER_BOOK").unwrap());
+    let page: usize = std::env::var("READER_PAGE").unwrap().parse().unwrap();
+    let ctx = egui::Context::default();
+    let mut app = SmartPdfReaderApp::with_state(
+        &ctx,
+        AppState::default(),
+        "target/preview-state.json".into(),
+    );
+    let tab = &mut app.tabs[0];
+    tab.current_book = Some(path.clone());
+    tab.page = page;
+    tab.layout = PageLayout::Single;
+    tab.bilingual_split = true;
+    tab.fit_width = true;
+    tab.in_flight_renders.extend([(0, 0), (0, 1), (0, 2)]);
+    let book = app
+        .state
+        .books
+        .entry(path.to_string_lossy().into_owned())
+        .or_default();
+    if epub::is_epub(&path) {
+        let epub = epub::open(&path).unwrap();
+        let mut count = 0;
+        for block in epub.chapters.iter().flat_map(|c| &c.blocks) {
+            if let epub::BlockKind::Image {
+                path: entry, size, ..
+            } = &block.kind
+            {
+                count += 1;
+                if std::env::var_os("CHECK_IMAGES").is_some() {
+                    assert_ne!(size.0, 0);
+                    assert!(epub::picture(&path, entry).is_some());
+                }
+            }
+        }
+        eprintln!("{count} EPUB pictures");
+        tab.page_count = epub.chapters.len();
+        tab.epub = Some(Arc::new(epub));
+        tab.page_text = tab
+            .epub
+            .as_ref()
+            .unwrap()
+            .chapter(page)
+            .unwrap()
+            .text
+            .clone();
+    } else {
+        tab.page_count = page;
+        tab.page_text = extract_page_text(&path, page).unwrap();
+        tab.word_cache.insert(page, extract_page_words(&path, page));
+        let raw = render_pdf_page_raw(&path, page, 960, false, false).unwrap();
+        tab.page_aspects
+            .insert(page, raw.height as f32 / raw.width as f32);
+        tab.raw_cache.insert((page, 960), raw);
+    }
+    tab.extracted_text_ready = true;
+    tab.page_text_for_page = page;
+    if let Some(file) = std::env::var_os("READER_TEXT") {
+        book.translations
+            .insert(page, std::fs::read_to_string(file).unwrap());
+    }
+    let palette = app.current_eye_profile().tone.palette();
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 1200.0));
+    let output = ctx.run(
+        egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::none().fill(palette.canvas_bg))
+                .show(ctx, |ui| app.draw_bilingual(ctx, ui, palette));
+        },
+    );
+    if let Some(figures) = &app.tabs[0].pdf_figures {
+        eprintln!("PDF strips {:?}", figures.strips);
+    }
+    // Software rasterizer for a single frame. Sample egui's font atlas and page textures.
+    let mut textures = HashMap::new();
+    for (id, delta) in output.textures_delta.set {
+        let size = delta.image.size();
+        let pixels = match delta.image {
+            egui::ImageData::Color(c) => c.pixels.clone(),
+            egui::ImageData::Font(f) => f.srgba_pixels(None).collect(),
+        };
+        textures.insert(id, (size, pixels));
+    }
+    let mut png = image::RgbImage::new(1440, 1200);
+    for shape in ctx.tessellate(output.shapes, output.pixels_per_point) {
+        let egui::epaint::Primitive::Mesh(mesh) = shape.primitive else {
+            continue;
+        };
+        let ([w, h], pixels) = &textures[&mesh.texture_id];
+        for triangle in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| mesh.vertices[triangle[i] as usize]);
+            let bounds = Rect::from_points(&[a.pos, b.pos, c.pos])
+                .intersect(shape.clip_rect)
+                .intersect(screen);
+            let cross = |u: Vec2, v: Vec2| u.x * v.y - u.y * v.x;
+            let det = cross(b.pos - a.pos, c.pos - a.pos);
+            if det.abs() < 0.00001 {
+                continue;
+            }
+            for y in bounds.top() as u32..bounds.bottom().ceil() as u32 {
+                for x in bounds.left() as u32..bounds.right().ceil() as u32 {
+                    let d = Pos2::new(x as f32 + 0.5, y as f32 + 0.5) - a.pos;
+                    let u = cross(d, c.pos - a.pos) / det;
+                    let v = cross(b.pos - a.pos, d) / det;
+                    if u < 0.0 || v < 0.0 || u + v > 1.0 {
+                        continue;
+                    }
+                    let uv = a.uv + (b.uv - a.uv) * u + (c.uv - a.uv) * v;
+                    let tex = pixels[((uv.y * *h as f32) as usize).min(h - 1) * w
+                        + ((uv.x * *w as f32) as usize).min(w - 1)];
+                    let channel = |i: usize| {
+                        tex[i] as f32
+                            * (a.color[i] as f32 * (1.0 - u - v)
+                                + b.color[i] as f32 * u
+                                + c.color[i] as f32 * v)
+                            / 255.0
+                    };
+                    for (i, value) in png.get_pixel_mut(x, y).0.iter_mut().enumerate() {
+                        *value = (channel(i) + *value as f32 * (1.0 - channel(3) / 255.0)) as u8;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(file) = std::env::var_os("READER_PNG") {
+        png.save_with_format(file, image::ImageFormat::Png).unwrap();
+    }
+}
