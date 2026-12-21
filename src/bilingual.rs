@@ -832,4 +832,78 @@ mod tests {
             }));
         }
     }
+
+    #[test]
+    fn a_new_paragraph_above_does_not_move_the_text_being_read() {
+        use crate::{reader_canvas::PageLayout, storage::AppState, BookTab};
+        let ctx = egui::Context::default();
+        let file = std::env::temp_dir().join("reader-persian-anchor.json");
+        let mut app = SmartPdfReaderApp::with_state(&ctx, AppState::default(), file);
+        let mut tab = BookTab::new(1, &app.state);
+        tab.current_book = Some("fixture.pdf".into());
+        tab.page_count = 1;
+        tab.layout = PageLayout::Single;
+        tab.in_flight_renders.extend([(10, 0), (11, 0), (12, 0)]);
+        app.tabs.push(tab);
+        app.activate_tab(1);
+        let page = |word: &str| {
+            let lines: Vec<_> = (0..60).map(|i| format!("{word} {i}")).collect();
+            lines.join("\n\n")
+        };
+        app.tabs[1].page = 1;
+        app.tabs[1].page_text = page("Paragraph");
+        app.tabs[1].page_text_for_page = 1;
+        let book = app.state.books.entry("fixture.pdf".into()).or_default();
+        book.translations.insert(1, page("بند"));
+        let palette = app.current_eye_profile().tone.palette();
+        let mut draw = |app: &mut SmartPdfReaderApp, wheel: f32| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 720.0))),
+                ..Default::default()
+            };
+            input
+                .events
+                .push(egui::Event::PointerMoved(Pos2::new(900.0, 500.0)));
+            if wheel != 0.0 {
+                input.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, wheel),
+                    modifiers: Default::default(),
+                });
+            }
+            let output = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.draw_bilingual(ctx, ui, palette));
+            });
+            let mut shown = Vec::new();
+            for clipped in output.shapes {
+                if let egui::Shape::Text(text) = &clipped.shape {
+                    if text.pos.x >= 600.0 && clipped.clip_rect.contains(text.pos) {
+                        shown.push((text.galley.text().to_owned(), text.pos.y));
+                    }
+                }
+            }
+            shown
+        };
+        draw(&mut app, 0.0);
+        draw(&mut app, -900.0);
+        for _ in 0..40 {
+            draw(&mut app, 0.0);
+        }
+        let before = draw(&mut app, 0.0);
+        let first = persian_bidi::reorder_line_for_egui("بند 0");
+        assert!(before.iter().all(|(text, _)| *text != first));
+        let live = app
+            .live
+            .begin(crate::live::Job::Background, "fixture.pdf", 1, &ctx);
+        live.ready(0, &"یک بند خیلی بلندتر از قبل ".repeat(30));
+        let after = draw(&mut app, 0.0);
+        let common: Vec<_> = before
+            .iter()
+            .filter_map(|(text, y)| Some((y, after.iter().find(|(new, _)| new == text)?.1)))
+            .collect();
+        assert!(common.len() > 5, "{before:?} {after:?}");
+        for (old, new) in common {
+            assert!((old - new).abs() < 1.5, "{old} moved to {new}");
+        }
+    }
 }

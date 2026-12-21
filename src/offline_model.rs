@@ -311,31 +311,57 @@ pub fn translate(
     let owner = std::thread::current().id();
     // The server queues what does not fit, so the graphics card may have fewer places.
     let workers = slots(cpus()).max(4);
-    translate_parts(text, glossary, workers, cancelled, live, |prompt| {
-        let key = (model.clone(), prompt);
+    let source = model.to_string_lossy().into_owned();
+    translate_parts(
+        text,
+        glossary,
+        workers,
+        cancelled,
+        live,
+        remembered(source, |messages| {
+            let server = server
+                .get_or_init(|| InUse::start(&program, &model, graphics, owner, cancelled))
+                .as_ref()
+                .map_err(Clone::clone)?;
+            ai_server::chat(&server.0, "", "offline", messages)
+        }),
+    )
+}
+
+/// The same work with a translation model that runs on a server of the reader.
+pub fn translate_on_server(
+    text: &str,
+    glossary: &Glossary,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    live: Option<&LivePage>,
+    (address, model): (&str, &str),
+    ask: impl Fn(serde_json::Value) -> Result<String, String> + Sync,
+) -> Result<String, String> {
+    let source = format!("{address} {model}");
+    translate_parts(text, glossary, 4, cancelled, live, remembered(source, ask))
+}
+
+/// `source` is the model, because another model gives another answer.
+fn remembered(
+    source: String,
+    ask: impl Fn(serde_json::Value) -> Result<String, String> + Sync,
+) -> impl Fn(String) -> Result<String, String> + Sync {
+    move |prompt| {
+        let key = (source.clone(), prompt);
         if let Some(answer) = answers().get(&key) {
             return Ok(answer.clone());
         }
-        let server = server
-            .get_or_init(|| InUse::start(&program, &model, graphics, owner, cancelled))
-            .as_ref()
-            .map_err(Clone::clone)?;
-        let answer = ai_server::chat(
-            &server.0,
-            "",
-            "offline",
-            json!([{ "role": "user", "content": key.1 }]),
-        )?;
+        let answer = ask(json!([{ "role": "user", "content": key.1 }]))?;
         let mut answers = answers();
         if answers.len() >= KEPT_ANSWERS {
             answers.clear();
         }
         answers.insert(key, answer.clone());
         Ok(answer)
-    })
+    }
 }
 
-type Answers = HashMap<(PathBuf, String), String>;
+type Answers = HashMap<(String, String), String>;
 
 /// Turning a page stops its translation. The paragraphs that were ready are kept,
 /// so coming back continues the work. This is at most a few megabytes.
@@ -936,6 +962,25 @@ mod tests {
             .unwrap();
             assert_eq!(result, "بخوان");
             assert_eq!(count.get(), expected);
+        }
+    }
+
+    #[test]
+    fn a_finished_paragraph_is_not_asked_again() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let page = "Only this test sends this sentence.";
+        let ask = |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok("یک جمله.".to_owned())
+        };
+        for (model, expected) in [("small", 1), ("small", 1), ("large", 2)] {
+            let server = ("test-server", model);
+            let glossary = Glossary::default();
+            let text = translate_on_server(page, &glossary, &|| false, None, server, ask).unwrap();
+            assert_eq!(
+                (text.as_str(), calls.load(Ordering::Relaxed)),
+                ("یک جمله.", expected)
+            );
         }
     }
 

@@ -1257,7 +1257,7 @@ impl SmartPdfReaderApp {
             "Translating to Persian…".to_string()
         };
         let mut cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
-        if target.cache_page && cfg.backend == TranslatorBackend::OfflineModel {
+        if target.cache_page && cfg.by_paragraph() {
             let book = target.path.to_string_lossy();
             cfg.live = Some(self.live.begin(Job::Page, &book, target.page, ctx));
         }
@@ -1333,7 +1333,7 @@ impl SmartPdfReaderApp {
                 pages,
                 &cancelled,
                 |page| {
-                    if cfg.backend == TranslatorBackend::OfflineModel {
+                    if cfg.by_paragraph() {
                         cfg.live =
                             Some(live.begin(Job::Queue, &path.to_string_lossy(), page, &ctx));
                     }

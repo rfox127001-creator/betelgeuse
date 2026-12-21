@@ -94,6 +94,19 @@ impl TranslatorConfig {
             && offline_model::check(&self.offline_program, &self.offline_model).is_ok()
     }
 
+    /// Translation models like Hy-MT take one paragraph and a short request at a time,
+    /// here or on another computer. Their paragraphs can be shown one by one.
+    pub fn by_paragraph(&self) -> bool {
+        match self.backend {
+            TranslatorBackend::OfflineModel => true,
+            TranslatorBackend::OpenAiCompatible => {
+                let model = self.openai_model.to_lowercase();
+                model.contains("hy-mt") || model.contains("hunyuan-mt")
+            }
+            _ => false,
+        }
+    }
+
     /// The name saved beside each translation, so a better engine can redo it later.
     pub fn engine_label(&self) -> String {
         match self.backend {
@@ -457,6 +470,17 @@ fn translate_input(
             )?;
             Ok(polish_persian_output(&translated))
         }
+        TranslatorBackend::OpenAiCompatible if !explain && cfg.by_paragraph() => {
+            let translated = offline_model::translate_on_server(
+                text,
+                &glossary,
+                cancelled.unwrap_or(&|| false),
+                cfg.live.as_deref(),
+                (&cfg.openai_base_url, &cfg.openai_model),
+                |messages| openai_chat(cfg, messages),
+            )?;
+            Ok(polish_persian_output(&translated))
+        }
         TranslatorBackend::OpenAiCompatible => {
             let content = openai_chat(
                 cfg,
@@ -514,8 +538,8 @@ pub fn translate_chapter(
     // whole chapter and starts where the reader is. A language model loses lines in long texts.
     let portion = match (cfg.backend, batch) {
         (_, true) => 160,
+        _ if cfg.by_paragraph() => usize::MAX,
         (TranslatorBackend::OpenAiCompatible, _) => 2_800,
-        (TranslatorBackend::OfflineModel, _) => usize::MAX,
         _ => 8_000,
     };
     if let Some(live) = &cfg.live {
@@ -723,6 +747,11 @@ mod tests {
             cfg.offline_model = env("LIVE_GGUF");
             cfg.offline_program = env("LIVE_LLAMA");
         }
+        if !env("LIVE_AI").is_empty() {
+            cfg.backend = TranslatorBackend::OpenAiCompatible;
+            cfg.openai_base_url = env("LIVE_AI");
+            cfg.openai_model = env("LIVE_MODEL");
+        }
         let shown = crate::live::Live::default();
         let page = shown.begin(crate::live::Job::Page, "book", 1, &Default::default());
         shown.set_reading(1, env("LIVE_READING").parse().unwrap_or(0));
@@ -759,6 +788,20 @@ mod tests {
         );
         std::fs::write(env("LIVE_OUT"), text).unwrap();
         offline_model::stop();
+    }
+
+    #[test]
+    fn translation_models_on_a_server_work_by_paragraph() {
+        let mut cfg = TranslatorConfig {
+            backend: TranslatorBackend::OpenAiCompatible,
+            openai_model: "tencent/Hy-MT2-30B-A3B-Q8_0.gguf".into(),
+            ..Default::default()
+        };
+        assert!(cfg.by_paragraph());
+        cfg.openai_model = "gemma-4-12b".into();
+        assert!(!cfg.by_paragraph());
+        cfg.backend = TranslatorBackend::OfflineModel;
+        assert!(cfg.by_paragraph());
     }
 
     #[test]
