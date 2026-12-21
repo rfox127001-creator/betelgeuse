@@ -1,5 +1,33 @@
 //! Fixed translations, one `english = فارسی` per line, so a term reads the same in the whole book.
 
+pub const OLD_DEFAULT: &str = "\
+container = کانتینر
+pod = پاد
+cluster = خوشه
+kubernetes = کوبرنتیز
+kernel = کرنل
+namespace = فضای نام (namespace)
+node = نود
+liveness probe = پروب زنده‌بودن (liveness probe)
+readiness probe = پروب آمادگی (readiness probe)
+startup probe = پروب شروع (startup probe)
+probe = پروب
+application = برنامه
+memory leak = نشت حافظه
+infinite loop = حلقهٔ بی‌پایان
+deadlock = بن‌بست
+thread = ترد
+goroutine = گوروتین
+pointer = اشاره‌گر
+string = رشته
+integer overflow = سرریز عدد صحیح
+integer literal = عدد صحیح نوشته‌شده در کد
+octal = مبنای ۸
+underscore = زیرخط (_)
+exit code = کد خروج
+endpoint = نقطهٔ پایانی (endpoint)
+";
+
 pub const DEFAULT: &str = "\
 container = کانتینر
 pod = پاد
@@ -26,6 +54,108 @@ octal = مبنای ۸
 underscore = زیرخط (_)
 exit code = کد خروج
 endpoint = نقطهٔ پایانی (endpoint)
+Linux = Linux
+GRUB = GRUB
+Ubuntu = Ubuntu
+Debian = Debian
+Rust = Rust
+Cargo = Cargo
+Unix = Unix
+Bash = Bash
+operating system = سیستم‌عامل
+distribution = توزیع
+boot loader = بوت‌لودر
+bootloader = بوت‌لودر
+boot partition = پارتیشن بوت
+partition table = جدول پارتیشن‌ها
+disk partition = پارتیشن دیسک
+flash drive = فلش‌درایو
+hard drive = هارددیسک
+solid-state drive = درایو حالت‌جامد
+device driver = درایور دستگاه
+driver = درایور
+firmware = سفت‌افزار
+file system = سیستم فایل
+filesystem = سیستم فایل
+mount point = نقطهٔ اتصال
+mount option = گزینهٔ مانت
+directory = دایرکتوری
+directories = دایرکتوری‌ها
+home directory = دایرکتوری خانگی
+home directories = دایرکتوری‌های خانگی
+root directory = دایرکتوری ریشه
+working directory = دایرکتوری کاری
+symbolic link = لینک نمادین
+hard link = لینک سخت
+file descriptor = توصیفگر فایل
+file permission = مجوز فایل
+executable file = فایل اجرایی
+configuration file = فایل پیکربندی
+shell = شل
+shell script = اسکریپت شل
+command line = خط فرمان
+command-line option = گزینهٔ خط فرمان
+environment variable = متغیر محیطی
+standard input = ورودی استاندارد
+standard output = خروجی استاندارد
+standard error = خروجی خطای استاندارد
+superuser = کاربر ارشد
+root user = کاربر ریشه
+user ID = شناسهٔ کاربر
+group ID = شناسهٔ گروه
+process ID = شناسهٔ فرایند
+system call = فراخوانی سیستمی
+kernel module = ماژول کرنل
+user space = فضای کاربر
+kernel space = فضای کرنل
+virtual memory = حافظهٔ مجازی
+swap space = فضای سواپ
+package manager = مدیر بسته
+network interface = رابط شبکه
+IP address = آدرس IP
+IP addresses = آدرس‌های IP
+source code = کد منبع
+open source = متن‌باز
+open-source = متن‌باز
+library = کتابخانه
+libraries = کتابخانه‌ها
+compiler = کامپایلر
+compilation = کامپایل
+compile time = زمان کامپایل
+compile-time error = خطای زمان کامپایل
+runtime error = خطای زمان اجرا
+syntax error = خطای نحوی
+crate = کریت
+macro = ماکرو
+macro call = فراخوانی ماکرو
+function call = فراخوانی تابع
+blanket implementation = پیاده‌سازی فراگیر
+trait bound = قید تریت
+trait object = شیء تریت
+ownership = مالکیت
+borrowing = قرض‌گیری
+borrow checker = بررسی‌کنندهٔ قرض‌گیری
+mutable reference = ارجاع تغییرپذیر
+immutable reference = ارجاع تغییرناپذیر
+dangling pointer = اشاره‌گر معلق
+null pointer = اشاره‌گر تهی
+raw pointer = اشاره‌گر خام
+smart pointer = اشاره‌گر هوشمند
+memory safety = ایمنی حافظه
+memory allocation = تخصیص حافظه
+stack overflow = سرریز پشته
+garbage collector = زباله‌روب
+type inference = استنتاج نوع
+data type = نوع داده
+string literal = لیترال رشته‌ای
+pattern matching = تطبیق الگو
+concurrency = هم‌روندی
+parallelism = موازی‌سازی
+race condition = وضعیت رقابتی
+data race = رقابت داده‌ای
+mutex = قفل انحصاری
+unit test = آزمون واحد
+integration test = آزمون یکپارچه‌سازی
 ";
 
 #[derive(Debug, Clone, Default)]
@@ -129,7 +259,7 @@ fn plural_of(meaning: &str) -> String {
         });
     // «پروب آمادگی» becomes «پروب‌های آمادگی»
     match word.split_once(' ') {
-        Some((first, rest)) => format!("{first}\u{200c}های {rest}{extra}"),
+        Some((first, rest)) => format!("{}\u{200c}های {rest}{extra}", first.trim_end_matches('ٔ')),
         None => format!("{word}\u{200c}ها{extra}"),
     }
 }
@@ -152,6 +282,18 @@ mod tests {
         );
         assert_eq!(used.len(), 4);
         assert!(glossary.lines_for("nothing here").is_empty());
+    }
+
+    #[test]
+    fn linux_and_rust_terms_handle_case_and_plurals() {
+        let (text, _) = Glossary::parse(DEFAULT).replace(
+            "RUST libraries, drivers, mount options, dangling pointers",
+            |word| word,
+        );
+        assert_eq!(
+            text,
+            "Rust کتابخانه‌ها, درایور‌ها, گزینه‌های مانت, اشاره‌گر‌های معلق"
+        );
     }
 
     #[test]

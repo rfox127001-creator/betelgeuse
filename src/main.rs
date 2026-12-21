@@ -3,9 +3,9 @@
 mod ai_server;
 mod ai_setup;
 mod bilingual;
-mod built_in;
 mod book_tabs;
 mod bookshelf;
+mod built_in;
 mod dictionary;
 mod epub;
 mod epub_view;
@@ -59,7 +59,7 @@ use reading_progress::{
 };
 use storage::{load_state, AppState, HighlightColor, StateWriter};
 use translation_queue::QueueUpdate;
-use translator::{translate_chapter, translate_or_explain};
+use translator::{translate_chapter, translate_or_explain, TranslatorBackend, TranslatorConfig};
 
 const MAX_RAW_CACHE: usize = 16;
 const MAX_CONCURRENT_RENDERS: usize = 3;
@@ -136,6 +136,12 @@ enum BgEvent {
         result: Result<String, String>,
     },
     Queue(QueueUpdate),
+    Prepared {
+        page: usize,
+        engine: String,
+        previous: Option<String>,
+        result: Result<Option<String>, String>,
+    },
     AiSetup(ai_setup::AiSetupEvent),
     VoiceInstalled(Result<(), String>),
     QueuePageSaved(usize, std::io::Result<()>),
@@ -149,6 +155,43 @@ enum BgEvent {
         key: String,
         cover: Cover,
     },
+}
+
+fn translate_page(
+    cfg: &TranslatorConfig,
+    path: &std::path::Path,
+    epub: Option<&EpubBook>,
+    ocr: Option<&String>,
+    page: usize,
+    cancelled: &AtomicBool,
+    background: bool,
+) -> Result<Option<String>, String> {
+    let stopped = || cancelled.load(Ordering::Relaxed);
+    if let Some(book) = epub {
+        return match book.chapter(page) {
+            Some(chapter) => translate_chapter(cfg, chapter, stopped),
+            None => Ok(None),
+        };
+    }
+    let text = match ocr {
+        Some(text) => text.clone(),
+        None => extract_page_text(path, page)?,
+    };
+    if text.trim().is_empty() || stopped() {
+        return Ok(None);
+    }
+    let output = if !background && cfg.backend == TranslatorBackend::BuiltIn {
+        translate_or_explain(cfg, &text, false)?
+    } else {
+        translator::translate_cancellable(cfg, &text, false, Some(&stopped))?
+    };
+    if stopped() {
+        return Ok(None);
+    }
+    if output.trim().is_empty() {
+        return Err("The translation service returned empty text.".to_string());
+    }
+    Ok(Some(output))
 }
 
 struct TranslationQueue {
@@ -216,6 +259,8 @@ struct SmartPdfReaderApp {
     cover_jobs: HashSet<String>,
 
     translation_queue: Option<TranslationQueue>,
+    prepare_pages: Vec<usize>,
+    preparing: Option<Arc<AtomicBool>>,
     ai_setup: ai_setup::AiSetup,
     status_msg: String,
     side_open: bool,
@@ -309,6 +354,8 @@ impl SmartPdfReaderApp {
             covers: HashMap::new(),
             cover_jobs: HashSet::new(),
             translation_queue: None,
+            prepare_pages: Vec::new(),
+            preparing: None,
             ai_setup: ai_setup::AiSetup::default(),
             status_msg: String::new(),
             side_open: false,
@@ -690,6 +737,13 @@ impl SmartPdfReaderApp {
                 book.translations.get(&clamped).cloned().unwrap_or_default();
             self.save_state();
         }
+        if clamped != previous {
+            if self.tabs[self.active_tab].bilingual_split {
+                self.prepare_from(clamped);
+            } else {
+                self.stop_preparing();
+            }
+        }
         self.request_page_text(clamped);
     }
 
@@ -941,6 +995,129 @@ impl SmartPdfReaderApp {
         self.tabs[self.active_tab].tex_cache.clear();
     }
 
+    fn stop_preparing(&mut self) {
+        self.prepare_pages.clear();
+        if let Some(cancel) = &self.preparing {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn prepare_from(&mut self, page: usize) {
+        self.stop_preparing();
+        if self.state.translator.can_improve() {
+            let last = self.tabs[self.active_tab]
+                .page_count
+                .min(page.saturating_add(2));
+            self.prepare_pages.extend(page..=last);
+        }
+    }
+
+    fn prepare_next_translation(&mut self, ctx: &egui::Context) {
+        let tab = &self.tabs[self.active_tab];
+        if self.prepare_pages.is_empty()
+            || self.preparing.is_some()
+            || self.translation_queue.is_some()
+            || tab.translating
+        {
+            return;
+        }
+        let Some(path) = tab.current_book.clone() else {
+            return;
+        };
+        let book = self
+            .state
+            .books
+            .entry(path.to_string_lossy().into_owned())
+            .or_default();
+        let Some((page, backend)) = translation_queue::next_background(book, &self.prepare_pages)
+        else {
+            self.prepare_pages.clear();
+            return;
+        };
+        let mut cfg = self.state.translator.clone();
+        if !cfg.can_improve() {
+            self.prepare_pages.clear();
+            return;
+        }
+        cfg.backend = backend;
+        let previous = book.translations.get(&page).cloned();
+        let ocr = book.ocr_pages.get(&page).cloned();
+        let epub = tab.epub.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.preparing = Some(cancelled.clone());
+        let (tx, ctx) = (self.bg_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let result = translate_page(
+                &cfg,
+                &path,
+                epub.as_deref(),
+                ocr.as_ref(),
+                page,
+                &cancelled,
+                true,
+            );
+            let _ = tx.send(BgEvent::Prepared {
+                page,
+                engine: cfg.engine_label(),
+                previous,
+                result,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn apply_prepared(
+        &mut self,
+        page: usize,
+        engine: String,
+        previous: Option<String>,
+        result: Result<Option<String>, String>,
+    ) {
+        // Keep the worker slot until even a cancelled job has finished.
+        let Some(cancelled) = self.preparing.take() else {
+            return;
+        };
+        if cancelled.load(Ordering::Relaxed) || !self.state.translator.can_improve() {
+            return;
+        }
+        let output = match result {
+            Ok(Some(text)) => text,
+            Ok(None) => {
+                self.prepare_pages.retain(|&p| p != page);
+                return;
+            }
+            Err(error) => {
+                self.status_msg = format!("Page {page}: {error}");
+                self.prepare_pages.clear();
+                return;
+            }
+        };
+        let Some(key) = self.current_key_str() else {
+            return;
+        };
+        let Some(book) = self.state.books.get_mut(&key) else {
+            return;
+        };
+        // A reader edit or another engine may have won while the model was busy.
+        if book.translations.get(&page) != previous.as_ref()
+            || (previous.is_some()
+                && !book
+                    .translated_by
+                    .get(&page)
+                    .is_some_and(|label| label == translator::BUILT_IN))
+        {
+            self.prepare_pages.retain(|&p| p != page);
+            return;
+        }
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.page == page && tab.translation_output == previous.as_deref().unwrap_or_default() {
+            tab.translation_output.clone_from(&output);
+        }
+        book.translations.insert(page, output);
+        book.translated_by.insert(page, engine);
+        self.save_state();
+    }
+
     fn trigger_translation(&mut self, ctx: &egui::Context, explain: bool) {
         self.translate_text(ctx, explain, false);
     }
@@ -975,8 +1152,27 @@ impl SmartPdfReaderApp {
                 && (whole_page || (tab.selected_text.is_empty() && text == tab.page_text)),
             engine: self.state.translator.engine_label(),
         };
+        if target.cache_page && self.state.translator.backend == TranslatorBackend::BuiltIn {
+            let key = target.path.to_string_lossy();
+            if let Some(saved) = self
+                .state
+                .books
+                .get(key.as_ref())
+                .and_then(|book| book.translations.get(&target.page))
+            {
+                tab.translation_output.clone_from(saved);
+                self.prepare_from(target.page);
+                return;
+            }
+            if self.translation_queue.is_some() {
+                return;
+            }
+        }
         let epub = tab.epub.clone().filter(|_| target.cache_page);
         tab.translating = true;
+        if target.cache_page {
+            self.prepare_from(target.page);
+        }
         self.status_msg = if explain {
             "Explaining in simple Persian…".to_string()
         } else {
@@ -1009,6 +1205,8 @@ impl SmartPdfReaderApp {
             .is_some_and(|book| book.translations.contains_key(&page));
         if !saved && !tab.translating && self.translation_queue.is_none() {
             self.start_translation_queue(ctx, vec![page]);
+        } else if saved {
+            self.prepare_from(page);
         }
     }
 
@@ -1024,6 +1222,10 @@ impl SmartPdfReaderApp {
             return;
         }
         let ocr_pages = book.ocr_pages.clone();
+        self.prepare_from(pages[0]);
+        if !self.prepare_pages.is_empty() && pages.len() > 1 {
+            self.prepare_pages.clone_from(&pages);
+        }
         let cancelled = Arc::new(AtomicBool::new(false));
         self.translation_queue = Some(TranslationQueue {
             key,
@@ -1045,27 +1247,15 @@ impl SmartPdfReaderApp {
                 pages,
                 &cancelled,
                 |page| {
-                    if let Some(book) = &epub {
-                        return match book.chapter(page) {
-                            Some(chapter) => translate_chapter(&cfg, chapter, || {
-                                cancelled.load(Ordering::Relaxed)
-                            }),
-                            None => Ok(None),
-                        };
-                    }
-                    let text = if let Some(text) = ocr_pages.get(&page) {
-                        text.clone()
-                    } else {
-                        extract_page_text(&path, page)?
-                    };
-                    if text.trim().is_empty() || cancelled.load(Ordering::Relaxed) {
-                        return Ok(None);
-                    }
-                    let output = translate_or_explain(&cfg, &text, false)?;
-                    if output.trim().is_empty() {
-                        return Err("The translation service returned empty text.".to_string());
-                    }
-                    Ok(Some(output))
+                    translate_page(
+                        &cfg,
+                        &path,
+                        epub.as_deref(),
+                        ocr_pages.get(&page),
+                        page,
+                        &cancelled,
+                        false,
+                    )
                 },
                 |update| {
                     let _ = tx.send(BgEvent::Queue(update));
@@ -1086,7 +1276,8 @@ impl SmartPdfReaderApp {
                     let book = self.state.books.entry(queue.key.clone()).or_default();
                     // A translation made by hand meanwhile with the same engine wins.
                     if !book.translations.contains_key(&page)
-                        || book.translated_by.get(&page) != Some(&queue.engine)
+                        || (queue.engine != translator::BUILT_IN
+                            && book.translated_by.get(&page) != Some(&queue.engine))
                     {
                         book.translations.insert(page, output.clone());
                         book.translated_by.insert(page, queue.engine.clone());
@@ -1118,6 +1309,9 @@ impl SmartPdfReaderApp {
             let queue = self.translation_queue.take().unwrap();
             let (cancelled, error) = queue.finished.unwrap();
             self.translation_failed = cancelled || error.is_some() || queue.save_error.is_some();
+            if self.translation_failed {
+                self.prepare_pages.clear();
+            }
             self.status_msg = if let Some(error) = queue.save_error.or(error) {
                 format!(
                     "Saved {} translation(s), but some pages failed. {error}",
@@ -1325,6 +1519,12 @@ impl SmartPdfReaderApp {
                     }
                 }
                 BgEvent::OcrReady { path, page, result } => self.apply_ocr(path, page, result),
+                BgEvent::Prepared {
+                    page,
+                    engine,
+                    previous,
+                    result,
+                } => self.apply_prepared(page, engine, previous, result),
                 BgEvent::Queue(update) => self.update_translation_queue(update),
                 BgEvent::VoiceInstalled(result) => self.apply_voice_install(result),
                 BgEvent::AiSetup(event) => self.apply_ai_setup(event),
@@ -1382,6 +1582,7 @@ impl SmartPdfReaderApp {
             }
         }
         self.finish_translation_queue();
+        self.prepare_next_translation(ctx);
         if received_any || self.render_jobs != 0 || self.tabs[self.active_tab].translating {
             ctx.request_repaint_after(Duration::from_millis(60));
         }
@@ -1393,6 +1594,19 @@ impl SmartPdfReaderApp {
             self.tabs[index].translating = false;
         }
         let visible = index == Some(self.active_tab);
+        if target.cache_page && target.engine == translator::BUILT_IN {
+            if self
+                .state
+                .books
+                .get(target.path.to_string_lossy().as_ref())
+                .is_some_and(|book| book.translations.contains_key(&target.page))
+            {
+                return;
+            }
+            if visible && result.is_err() {
+                self.prepare_pages.clear();
+            }
+        }
         match result {
             Ok(text) => {
                 if let Some(index) = index {
@@ -2047,6 +2261,7 @@ impl eframe::App for SmartPdfReaderApp {
         if let Some(queue) = &self.translation_queue {
             queue.cancelled.store(true, Ordering::Relaxed);
         }
+        self.stop_preparing();
         libre::stop();
         offline_model::stop();
         self.save_state();

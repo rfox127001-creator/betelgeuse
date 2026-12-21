@@ -1,5 +1,26 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::storage::BookState;
+use crate::translator::{TranslatorBackend, BUILT_IN};
+
+/// Prepare quick copies first. Only a known built-in copy can be replaced.
+pub fn next_background(book: &BookState, pages: &[usize]) -> Option<(usize, TranslatorBackend)> {
+    for &page in pages {
+        if !book.translations.contains_key(&page) {
+            return Some((page, TranslatorBackend::BuiltIn));
+        }
+    }
+    pages
+        .iter()
+        .copied()
+        .find(|page| {
+            book.translated_by
+                .get(page)
+                .is_some_and(|label| label == BUILT_IN)
+        })
+        .map(|page| (page, TranslatorBackend::OfflineModel))
+}
+
 pub fn upcoming_pages(
     current: usize,
     page_count: usize,
@@ -67,6 +88,24 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_copies_then_upgrades_leave_other_translations_alone() {
+        use TranslatorBackend::{BuiltIn, OfflineModel};
+        let mut book = BookState::default();
+        let pages = [4, 5, 6];
+        for page in pages {
+            assert_eq!(next_background(&book, &pages), Some((page, BuiltIn)));
+            book.translations.insert(page, "سریع".into());
+            book.translated_by.insert(page, BUILT_IN.into());
+        }
+        assert_eq!(next_background(&book, &pages), Some((4, OfflineModel)));
+        book.translated_by.insert(4, "Hy-MT3".into());
+        book.translated_by.remove(&5);
+        assert_eq!(next_background(&book, &pages), Some((6, OfflineModel)));
+        book.translated_by.insert(6, "AI server".into());
+        assert_eq!(next_background(&book, &pages), None);
+    }
 
     #[test]
     fn plans_only_uncached_pages_in_the_next_five_positions() {

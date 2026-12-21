@@ -755,6 +755,51 @@ fn original_colors_keeps_the_study_panel_compact_and_exposes_pdf_geometry_contro
 }
 
 #[test]
+fn background_translation_respects_edits_and_page_changes() {
+    let mut test = ReaderTest::new("background", false);
+    let app = &mut test.app;
+    let key = app.current_key_str().unwrap();
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let cfg = &mut app.state.translator;
+    cfg.backend = TranslatorBackend::BuiltIn;
+    cfg.offline_model = file.path().display().to_string();
+    cfg.offline_program = cfg.offline_model.clone();
+    app.tabs[app.active_tab].page_count = 5;
+    app.prepare_from(1);
+    assert_eq!(app.prepare_pages, [1, 2, 3]);
+
+    let book = app.state.books.entry(key.clone()).or_default();
+    book.translations.insert(1, "edited".into());
+    book.translated_by.insert(1, translator::BUILT_IN.into());
+    app.preparing = Some(Arc::new(AtomicBool::new(false)));
+    app.apply_prepared(
+        1,
+        "model".into(),
+        Some("quick".into()),
+        Ok(Some("late".into())),
+    );
+    assert_eq!(app.state.books[&key].translations[&1], "edited");
+    assert_eq!(app.prepare_pages, [2, 3]);
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    app.preparing = Some(cancel.clone());
+    app.tabs[app.active_tab].bilingual_split = true;
+    app.change_location(2, false, false);
+    assert!(cancel.load(Ordering::Relaxed));
+    app.apply_prepared(
+        2,
+        translator::BUILT_IN.into(),
+        None,
+        Ok(Some("late".into())),
+    );
+    assert!(!app.state.books[&key].translations.contains_key(&2));
+    assert_eq!(app.prepare_pages, [2, 3, 4]);
+    app.state.translator.improve_in_background = false;
+    app.prepare_from(2);
+    assert!(app.prepare_pages.is_empty());
+}
+
+#[test]
 fn whole_book_skips_finished_pages_and_can_redo_those_of_another_engine() {
     let mut test = ReaderTest::new("whole-book", false);
     test.app.tabs[test.app.active_tab].page_count = 4;

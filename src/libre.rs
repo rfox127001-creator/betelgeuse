@@ -170,7 +170,7 @@ fn is_code_word(word: &str) -> bool {
 }
 
 /// Replaces code words and glossary terms by marks that LibreTranslate copies unchanged.
-fn protect(text: &str, glossary: &Glossary) -> (String, Vec<String>) {
+pub(crate) fn protect(text: &str, glossary: &Glossary) -> (String, Vec<String>) {
     let mut kept = Vec::new();
     if text.contains("ZQ") {
         return (text.to_owned(), kept);
@@ -213,7 +213,7 @@ fn protect(text: &str, glossary: &Glossary) -> (String, Vec<String>) {
 }
 
 /// Puts the kept words back. `None` means LibreTranslate lost or repeated one.
-fn restore(text: &str, kept: &[String]) -> Option<String> {
+pub(crate) fn restore(text: &str, kept: &[String]) -> Option<String> {
     let mut seen = vec![0_usize; kept.len()];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -263,6 +263,29 @@ pub(crate) fn translate_with(
     glossary: &Glossary,
     mut send: impl FnMut(&[String]) -> Result<Vec<String>, String>,
 ) -> Result<String, String> {
+    translate_prose(text, |prose| {
+        let protected: Vec<_> = prose.iter().map(|text| protect(text, glossary)).collect();
+        let sent: Vec<String> = protected.iter().map(|(text, _)| text.clone()).collect();
+        let mut done: Vec<Option<String>> = send(&sent)?
+            .iter()
+            .zip(&protected)
+            .map(|(text, (_, kept))| restore(text, kept))
+            .collect();
+        let failed: Vec<usize> = (0..done.len()).filter(|&i| done[i].is_none()).collect();
+        if !failed.is_empty() {
+            let plain: Vec<String> = failed.iter().map(|&i| prose[i].clone()).collect();
+            for (index, text) in failed.into_iter().zip(send(&plain)?) {
+                done[index] = Some(text);
+            }
+        }
+        Ok(done.into_iter().flatten().collect())
+    })
+}
+
+pub(crate) fn translate_prose(
+    text: &str,
+    translate: impl FnOnce(&[String]) -> Result<Vec<String>, String>,
+) -> Result<String, String> {
     let parts = parts(text);
     let prose: Vec<String> = parts
         .iter()
@@ -271,25 +294,12 @@ pub(crate) fn translate_with(
             _ => None,
         })
         .collect();
-    let protected: Vec<_> = prose.iter().map(|text| protect(text, glossary)).collect();
-    let sent: Vec<String> = protected.iter().map(|(text, _)| text.clone()).collect();
-    let mut done: Vec<Option<String>> = if sent.is_empty() {
+    let mut done = if prose.is_empty() {
         Vec::new()
     } else {
-        send(&sent)?
-            .iter()
-            .zip(&protected)
-            .map(|(text, (_, kept))| restore(text, kept))
-            .collect()
-    };
-    let failed: Vec<usize> = (0..done.len()).filter(|&i| done[i].is_none()).collect();
-    if !failed.is_empty() {
-        let plain: Vec<String> = failed.iter().map(|&i| prose[i].clone()).collect();
-        for (index, text) in failed.into_iter().zip(send(&plain)?) {
-            done[index] = Some(text);
-        }
+        translate(&prose)?
     }
-    let mut done = done.into_iter().flatten();
+    .into_iter();
     let mut out = String::new();
     for part in &parts {
         match part {

@@ -70,14 +70,17 @@ Open **Study → AI Setup** (in a narrow window, Study is in the **Tools** menu)
 1. **An AI on this computer:** start Ollama or LM Studio and press **Find AI on this computer**.
 2. **An AI on your home network:** open **Address, key and model**, type the address, such as `http://server-name:8080`, then press **Load Models**.
 3. **An internet service:** choose it from the list and enter your API key. The page text is sent to that service, and the service can charge for it.
-4. **No AI:** choose LibreTranslate. Install it once with `pip install libretranslate`.
-
-5. **A small AI model without internet:** choose **Small AI model (offline, from a file)**.
+4. **LibreTranslate:** install it once with `pip install libretranslate`.
+5. **Built-in:** get a quick Persian translation without starting a server. This needs a build with the `built-in-translator` feature and the English–Persian model files in `translation/en_fa` in the reader’s data folder or in LibreTranslate’s model folder.
+   - For better Persian, choose a model file and `llama-server` as described below. The background checkbox is on by default. When both files are ready, Betelgeuse prepares quick translations of the current page and the next two, then improves them with the small model. This also works for EPUB chapters.
+   - Changing pages or closing the book stops background work after the paragraphs already in progress. Only saved built-in translations are upgraded. Selected text is separate.
+6. **A small AI model without internet:** choose **Small AI model (offline, from a file)**.
    - Choose a translation model in the GGUF format that knows English and Persian, for example Hy-MT3-1.8B. Models are not part of Betelgeuse and have their own licenses.
    - Download [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) for your system, unpack it, and choose the file `llama-server`. If it is already in your `PATH`, Betelgeuse finds it.
+   - The model translates up to three paragraphs at once at low priority on the CPU. It uses half the logical CPUs, with at least one thread. No graphics card is needed.
    - A 2 GB model needs about 2 GB of free memory. It closes 5 minutes after the last page.
 
-None of these is needed to read books. Technical words can be fixed in **AI Setup → Glossary**, one per line: `container = کانتینر`.
+None of these is needed to read books. The glossary includes Linux and Rust terms. An unchanged default glossary updates automatically. You can edit **AI Setup → Glossary** with one entry per line, such as `container = کانتینر`.
 
 Press **Test Translation** to check your choice. The API key is stored in Betelgeuse's settings file on your computer and is left out of backups.
 

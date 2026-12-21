@@ -110,6 +110,15 @@ impl SmartPdfReaderApp {
             TranslatorBackend::OpenAiCompatible => changed |= self.draw_ai_server(ctx, ui),
             TranslatorBackend::BuiltIn => {
                 ui.small("Translates inside Betelgeuse. No server or internet is needed.");
+                changed |= ui.checkbox(&mut self.state.translator.improve_in_background,
+                    "Use the small offline model to improve this page and the next two in the background.").changed();
+                changed |= self.draw_offline_model(ui);
+                let cfg = &self.state.translator;
+                ui.label(if offline_model::check(&cfg.offline_program, &cfg.offline_model).is_ok() {
+                    "The better model is ready."
+                } else {
+                    "The better model is not ready. Built-in translation still works on its own."
+                });
             }
             TranslatorBackend::OfflineModel => changed |= self.draw_offline_model(ui),
             TranslatorBackend::LibreTranslate => {
@@ -167,6 +176,7 @@ impl SmartPdfReaderApp {
 
         ui.collapsing("Backup and restore", |ui| self.draw_backup(ctx, ui));
         if changed {
+            self.stop_preparing();
             self.save_state();
         }
     }
@@ -372,6 +382,7 @@ impl SmartPdfReaderApp {
             book.is_some_and(|book| {
                 book.translations.contains_key(&page)
                     && !(whole_book
+                        && self.state.translator.backend != TranslatorBackend::BuiltIn
                         && self.ai_setup.redo_other_engines
                         && book.translated_by.get(&page) != Some(&engine))
             })
@@ -443,10 +454,12 @@ impl SmartPdfReaderApp {
             ui.small(
                 "Keep Betelgeuse open and the computer awake. Finished pages are saved one by one.",
             );
-            ui.checkbox(
-                &mut self.ai_setup.redo_other_engines,
-                "Replace translations made by another engine",
-            );
+            if self.state.translator.backend != TranslatorBackend::BuiltIn {
+                ui.checkbox(
+                    &mut self.ai_setup.redo_other_engines,
+                    "Replace translations made by another engine",
+                );
+            }
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(count > 0, egui::Button::new("Start"))

@@ -98,13 +98,67 @@ fn by_sentence(
         .collect())
 }
 
-pub fn translate(text: &str, glossary: &Glossary) -> Result<String, String> {
-    crate::libre::translate_with(text, glossary, |batch| by_sentence(batch, engine::run))
+#[cfg(any(feature = "built-in-translator", test))]
+fn broken(source: &str, answer: &str) -> bool {
+    let answer = answer.trim();
+    let length = source.chars().count();
+    let size = answer.chars().count();
+    if size == 0 || (length > 40 && (size > 4 * length || size * 5 < length)) {
+        return true;
+    }
+    let mut previous = "";
+    let mut run = 0;
+    for word in answer
+        .split(|c: char| !c.is_alphanumeric() && c != '\u{200c}')
+        .filter(|w| !w.is_empty())
+    {
+        run = if word == previous { run + 1 } else { 1 };
+        if run >= 4 {
+            return true;
+        }
+        previous = word;
+    }
+    let mut mark = None;
+    run = 0;
+    for c in answer.chars().filter(|c| !c.is_whitespace()) {
+        if c.is_alphanumeric() {
+            mark = None;
+        } else {
+            run = if mark == Some(c) { run + 1 } else { 1 };
+            if run >= 4 {
+                return true;
+            }
+            mark = Some(c);
+        }
+    }
+    false
+}
+
+pub fn translate(
+    text: &str,
+    glossary: &Glossary,
+    cancel: Option<&dyn Fn() -> bool>,
+) -> Result<String, String> {
+    crate::libre::translate_prose(text, |batch| {
+        let run = |sentences: &[&str]| engine::run(sentences, glossary);
+        let Some(cancel) = cancel else {
+            return by_sentence(batch, run);
+        };
+        // Release the engine between speculative paragraphs for the open page.
+        let mut out = Vec::new();
+        for paragraph in batch {
+            if cancel() {
+                break;
+            }
+            out.extend(by_sentence(std::slice::from_ref(paragraph), run)?);
+        }
+        Ok(out)
+    })
 }
 
 #[cfg(not(feature = "built-in-translator"))]
 mod engine {
-    pub fn run(_: &[&str]) -> Result<Vec<String>, String> {
+    pub fn run(_: &[&str], _: &super::Glossary) -> Result<Vec<String>, String> {
         Err("This copy of Betelgeuse was built without the built-in translator. Choose another engine in AI Setup.".to_owned())
     }
 }
@@ -153,32 +207,75 @@ mod engine {
         )
     }
 
-    pub fn run(sentences: &[&str]) -> Result<Vec<String>, String> {
+    pub fn run(sentences: &[&str], glossary: &super::Glossary) -> Result<Vec<String>, String> {
         let explain = |err: anyhow::Error| format!("Built-in translator: {err}");
         let mut slot = OPEN.lock().unwrap_or_else(|err| err.into_inner());
         if slot.is_none() {
             let folder = super::find_model().ok_or(super::MISSING)?;
             *slot = Some(open(&folder).map_err(explain)?);
         }
-        let options: TranslationOptions<String, String> = TranslationOptions {
+        let mut options: TranslationOptions<String, String> = TranslationOptions {
             beam_size: 4,
             length_penalty: 0.2,
             replace_unknowns: true,
             max_batch_size: 32,
             ..Default::default()
         };
-        let done = slot
-            .as_ref()
-            .unwrap()
-            .translate_batch(sentences, &options, None)
+        let translator = slot.as_ref().unwrap();
+        // Restore each sentence before checking its length. Keep the unmarked
+        // English for a lost glossary mark or a failed second translation.
+        let protected: Vec<_> = sentences
+            .iter()
+            .map(|s| crate::libre::protect(s, glossary))
+            .collect();
+        let inputs: Vec<_> = protected.iter().map(|(text, _)| text.as_str()).collect();
+        let done = translator
+            .translate_batch(&inputs, &options, None)
             .map_err(explain)?;
-        Ok(done.into_iter().map(|(text, _)| text).collect())
+        let mut answers = Vec::with_capacity(done.len());
+        let mut failed = Vec::new();
+        for ((&source, (_, kept)), (text, _)) in sentences.iter().zip(&protected).zip(done) {
+            let answer =
+                crate::libre::restore(&text, kept).filter(|answer| !super::broken(source, answer));
+            if answer.is_none() {
+                failed.push(answers.len());
+            }
+            answers.push(answer.unwrap_or_else(|| source.to_owned()));
+        }
+        if !failed.is_empty() {
+            options.beam_size = 1;
+            options.no_repeat_ngram_size = 3;
+            let plain: Vec<_> = failed.iter().map(|&i| sentences[i]).collect();
+            let retries = translator
+                .translate_batch(&plain, &options, None)
+                .map_err(explain)?;
+            for (index, (answer, _)) in failed.into_iter().zip(retries) {
+                if !super::broken(sentences[index], &answer) {
+                    answers[index] = answer;
+                }
+            }
+        }
+        Ok(answers)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_runs_and_extreme_sentence_lengths() {
+        for bad in ["  ", "سلام سلام سلام سلام.", "پایان!!!!", "؟ ؟ ؟ ؟"] {
+            assert!(broken("Short.", bad));
+        }
+        assert!(!broken("Short.", "سلام سلام سلام..."));
+        let source = "x".repeat(50);
+        assert!(broken(&source, &"ب".repeat(9)));
+        assert!(!broken(&source, &"ب".repeat(10)));
+        assert!(!broken(&source, &"ب".repeat(200)));
+        assert!(broken(&source, &"ب".repeat(201)));
+        assert!(!broken(&"x".repeat(40), "ب"));
+    }
 
     #[test]
     fn cuts_paragraphs_into_sentences() {

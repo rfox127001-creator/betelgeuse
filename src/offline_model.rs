@@ -5,7 +5,7 @@ use serde_json::json;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::ai_server;
@@ -17,8 +17,23 @@ pub const PROGRAM_PAGE: &str = "https://github.com/ggml-org/llama.cpp/releases";
 const IDLE: Duration = Duration::from_secs(5 * 60);
 /// Opening a model from a slow disk can take minutes.
 const START_LIMIT: Duration = Duration::from_secs(180);
-/// Small models lose sentences in long texts.
-const MAX_CHARS: usize = 1_500;
+// Budget even a byte per token: 480 source + 192 glossary + 128 instructions
+// and chat template, leaving 736 tokens for the more expensive Persian answer.
+const CONTEXT: usize = 1536;
+const MAX_CHARS: usize = 480;
+const TERM_BYTES: usize = 192;
+
+fn slots(cpus: usize) -> usize {
+    match cpus {
+        0..=3 => 1,
+        4..=7 => 2,
+        _ => 3,
+    }
+}
+
+fn cpus() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
 
 struct Running {
     child: Child,
@@ -81,17 +96,18 @@ pub fn translate(
     model: &str,
     text: &str,
     glossary: &Glossary,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, String> {
     let (program, model) = check(program, model)?;
-    // A page that holds only code or numbers does not need the model.
-    let mut server = None;
-    translate_with(text, glossary, |prompt| {
-        if server.is_none() {
-            server = Some(InUse::start(&program, &model)?);
-        }
-        let base = &server.as_ref().unwrap().0;
+    // Code-only pages never open the model. All workers share one idle lease.
+    let server = OnceLock::new();
+    translate_with(text, glossary, slots(cpus()), cancelled, |prompt| {
+        let server = server
+            .get_or_init(|| InUse::start(&program, &model))
+            .as_ref()
+            .map_err(Clone::clone)?;
         ai_server::chat(
-            base,
+            &server.0,
             "",
             "offline",
             json!([{ "role": "user", "content": prompt }]),
@@ -104,6 +120,19 @@ fn prompt(text: &str, terms: &[String]) -> String {
     let request = format!(
         "Translate the following text into Persian, without additional explanation.\n\n{text}"
     );
+    let mut budget = TERM_BYTES;
+    let terms: Vec<_> = terms
+        .iter()
+        .filter(|line| {
+            // Include the extra arrow byte and the line break.
+            if line.len() + 2 > budget {
+                return false;
+            }
+            budget -= line.len() + 2;
+            true
+        })
+        .map(String::as_str)
+        .collect();
     if terms.is_empty() {
         return request;
     }
@@ -114,33 +143,68 @@ fn prompt(text: &str, terms: &[String]) -> String {
 fn translate_with(
     text: &str,
     glossary: &Glossary,
-    mut ask: impl FnMut(String) -> Result<String, String>,
+    workers: usize,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    ask: impl Fn(String) -> Result<String, String> + Sync,
 ) -> Result<String, String> {
-    let mut out = String::new();
+    let mut out = Vec::new();
+    let mut jobs = Vec::new();
     for part in parts(text) {
         match part {
             Part::Blank => {}
-            Part::Code(line) => out.push_str(&line),
             Part::Prose(prose) if prose.chars().any(char::is_alphabetic) => {
-                for (index, piece) in crate::translator::chapter_chunks(&prose, MAX_CHARS)
+                // Bound UTF-8 bytes too when an English paragraph includes other scripts.
+                let width = prose.chars().map(char::len_utf8).max().unwrap_or(1);
+                for (index, piece) in crate::translator::chapter_chunks(&prose, MAX_CHARS / width)
                     .into_iter()
                     .enumerate()
                 {
-                    let answer = ask(prompt(piece, &glossary.lines_for(piece)))?;
-                    if answer.chars().count() > piece.chars().count() * 4 + 200 {
-                        return Err("This model repeats itself instead of translating. Choose a translation model.".into());
-                    }
                     if index > 0 {
-                        out.push(' ');
+                        out.push(" ".to_owned());
                     }
-                    out.push_str(answer.trim());
+                    jobs.push((out.len(), piece.to_owned()));
+                    out.push(String::new());
                 }
             }
-            Part::Prose(other) => out.push_str(&other),
+            Part::Code(line) | Part::Prose(line) => out.push(line),
         }
-        out.push('\n');
+        out.push("\n".to_owned());
     }
-    Ok(out.trim().to_owned())
+
+    // Take work in order, but only lock the queue to claim a piece or save its answer.
+    let count = workers.min(jobs.len());
+    let queue = Mutex::new((jobs.into_iter(), &mut out, None));
+    std::thread::scope(|scope| {
+        for _ in 0..count {
+            scope.spawn(|| loop {
+                let (index, piece) = {
+                    let mut state = queue.lock().unwrap();
+                    if cancelled() || state.2.is_some() { return; }
+                    let Some(job) = state.0.next() else { return };
+                    job
+                };
+                let result = ask(prompt(&piece, &glossary.lines_for(&piece)));
+                let mut state = queue.lock().unwrap();
+                let error = match result {
+                    Ok(answer) if answer.chars().count() <= piece.chars().count() * 4 + 200 => {
+                        state.1[index] = answer.trim().to_owned();
+                        continue;
+                    }
+                    Ok(_) => "This model repeats itself instead of translating. Choose a translation model.".into(),
+                    Err(error) => error,
+                };
+                state.2.get_or_insert(error);
+                return;
+            });
+        }
+    });
+    if let Some(error) = queue.into_inner().unwrap().2 {
+        return Err(error);
+    }
+    if cancelled() {
+        return Ok(String::new());
+    }
+    Ok(out.concat().trim().to_owned())
 }
 
 /// Keeps the server open while a page is translated.
@@ -209,11 +273,20 @@ fn spawn(program: &Path, model: &Path) -> Result<Running, String> {
         .map_err(|err| format!("Could not find a free port: {err}"))?
         .port();
     // 127.0.0.1: no other computer can reach the model.
+    let cpus = cpus();
+    let slots = slots(cpus);
     let child = crate::process::command(program)
         .arg("-m")
         .arg(model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
-        .args(["-c", "4096", "-np", "1", "--jinja"])
+        .args(["-dev", "none", "--prio", "-1", "--jinja"])
+        .args(["-t", &(cpus / 2).max(1).to_string()])
+        .args([
+            "-c",
+            &(CONTEXT * slots).to_string(),
+            "-np",
+            &slots.to_string(),
+        ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -257,7 +330,7 @@ mod tests {
     fn missing_pieces_are_explained_and_nothing_starts() {
         let glossary = Glossary::default();
         let ask = |program: &str, model: &str| {
-            translate(program, model, "Some text.", &glossary).unwrap_err()
+            translate(program, model, "Some text.", &glossary, &|| false).unwrap_err()
         };
         assert!(ask("", "").contains("Choose a model file"));
         assert!(ask("", "/nowhere/small.gguf").contains("small is not there"));
@@ -269,10 +342,10 @@ mod tests {
     #[test]
     fn code_stays_and_each_paragraph_gets_only_its_terms() {
         let glossary = Glossary::parse("container = کانتینر\nthread = ترد");
-        let mut asked = Vec::new();
+        let asked = Mutex::new(Vec::new());
         let page = "The container is restarted.\n\n$ kubectl get pods\n\n57";
-        let output = translate_with(page, &glossary, |prompt| {
-            asked.push(prompt);
+        let output = translate_with(page, &glossary, 3, &|| false, |prompt| {
+            asked.lock().unwrap().push(prompt);
             Ok("کانتینر دوباره شروع می‌شود.".into())
         })
         .unwrap();
@@ -280,6 +353,7 @@ mod tests {
             output,
             "کانتینر دوباره شروع می‌شود.\n\n$ kubectl get pods\n\n57"
         );
+        let asked = asked.into_inner().unwrap();
         assert_eq!(asked.len(), 1);
         assert!(asked[0].contains("container -> کانتینر") && !asked[0].contains("thread"));
         assert!(asked[0].ends_with("\n\nThe container is restarted."));
@@ -287,11 +361,51 @@ mod tests {
 
     #[test]
     fn a_model_that_repeats_itself_is_refused() {
-        let error = translate_with("Name a fruit.", &Glossary::default(), |_| {
+        let error = translate_with("Name a fruit.", &Glossary::default(), 1, &|| false, |_| {
             Ok("نارنگی ".repeat(100))
         })
         .unwrap_err();
         assert!(error.contains("repeats itself"));
+    }
+
+    #[test]
+    fn parallel_answers_keep_page_order() {
+        assert_eq!([3, 4, 7, 8].map(slots), [1, 2, 2, 3]);
+        let barrier = std::sync::Barrier::new(2);
+        let result = translate_with(
+            "First.\n\nSecond.",
+            &Glossary::default(),
+            2,
+            &|| false,
+            |request| {
+                barrier.wait();
+                if request.ends_with("First.") {
+                    std::thread::sleep(Duration::from_millis(10));
+                    Ok("یک".into())
+                } else {
+                    Ok("دو".into())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(result, "یک\n\nدو");
+    }
+
+    #[test]
+    fn workers_stop_on_error_or_cancellation() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let page = "First.\n\nSecond.\n\nThird.";
+        let calls = AtomicUsize::new(0);
+        let result = translate_with(page, &Glossary::default(), 2, &|| false, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Err("failed".into())
+        });
+        assert_eq!(result.unwrap_err(), "failed");
+        assert!(calls.load(Ordering::Relaxed) <= 2);
+        assert_eq!(
+            translate_with(page, &Glossary::default(), 2, &|| true, |_| unreachable!()).unwrap(),
+            ""
+        );
     }
 
     #[cfg(unix)]
@@ -304,6 +418,7 @@ mod tests {
             model.path().to_str().unwrap(),
             "Some text.",
             &Glossary::default(),
+            &|| false,
         )
         .unwrap_err();
         assert!(error.contains("could not open this model"), "{error}");

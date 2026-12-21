@@ -52,11 +52,30 @@ pub struct TranslatorConfig {
     pub offline_model: String,
     /// Path of `llama-server`. Empty: use the installed one.
     pub offline_program: String,
+    pub improve_in_background: bool,
     pub term_style: PersianTermStyle,
+    #[serde(deserialize_with = "saved_glossary")]
     pub glossary: String,
 }
 
+fn saved_glossary<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
+    let text = String::deserialize(input)?;
+    Ok(if text == glossary::OLD_DEFAULT {
+        glossary::DEFAULT.to_owned()
+    } else {
+        text
+    })
+}
+
+pub const BUILT_IN: &str = "Built-in translator";
+
 impl TranslatorConfig {
+    pub fn can_improve(&self) -> bool {
+        self.backend == TranslatorBackend::BuiltIn
+            && self.improve_in_background
+            && offline_model::check(&self.offline_program, &self.offline_model).is_ok()
+    }
+
     /// The name saved beside each translation, so a better engine can redo it later.
     pub fn engine_label(&self) -> String {
         match self.backend {
@@ -65,7 +84,7 @@ impl TranslatorConfig {
                 "" => format!("AI at {}", ai_server::host(&self.openai_base_url)),
                 model => model.to_owned(),
             },
-            TranslatorBackend::BuiltIn => "Built-in translator".to_owned(),
+            TranslatorBackend::BuiltIn => BUILT_IN.to_owned(),
             TranslatorBackend::OfflineModel => {
                 match offline_model::name(Path::new(self.offline_model.trim())).as_str() {
                     "" => "the offline model".to_owned(),
@@ -96,6 +115,7 @@ impl Default for TranslatorConfig {
             openai_api_key: String::new(),
             offline_model: String::new(),
             offline_program: String::new(),
+            improve_in_background: true,
             term_style: PersianTermStyle::PersianWithEnglish,
             glossary: glossary::DEFAULT.to_owned(),
         }
@@ -188,6 +208,15 @@ pub fn translate_or_explain(
     source: &str,
     explain: bool,
 ) -> Result<String, String> {
+    translate_cancellable(cfg, source, explain, None)
+}
+
+pub fn translate_cancellable(
+    cfg: &TranslatorConfig,
+    source: &str,
+    explain: bool,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<String, String> {
     let text = source.trim();
     if text.is_empty() {
         return Err("Select or enter text to translate.".to_string());
@@ -215,7 +244,11 @@ pub fn translate_or_explain(
                         .to_string(),
                 );
             }
-            Ok(polish_persian_output(&crate::built_in::translate(text, &glossary)?))
+            Ok(polish_persian_output(&crate::built_in::translate(
+                text,
+                &glossary,
+                cancelled.map(|f| f as &dyn Fn() -> bool),
+            )?))
         }
         TranslatorBackend::OfflineModel => {
             if explain {
@@ -229,6 +262,7 @@ pub fn translate_or_explain(
                 &cfg.offline_model,
                 text,
                 &glossary,
+                cancelled.unwrap_or(&|| false),
             )?;
             Ok(polish_persian_output(&translated))
         }
@@ -262,10 +296,10 @@ pub(crate) fn openai_chat(
 pub fn translate_chapter(
     cfg: &TranslatorConfig,
     chapter: &Chapter,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Sync,
 ) -> Result<Option<String>, String> {
-    translate_chapter_with(chapter, cancelled, |chunk| {
-        translate_or_explain(cfg, chunk, false)
+    translate_chapter_with(chapter, &cancelled, |chunk| {
+        translate_cancellable(cfg, chunk, false, Some(&cancelled))
     })
 }
 
@@ -296,6 +330,9 @@ fn translate_chapter_with(
                 return Ok(None);
             }
             let output = translate(chunk)?;
+            if cancelled() {
+                return Ok(None);
+            }
             if output.trim().is_empty() {
                 return Err("The translation service returned empty text.".to_owned());
             }
@@ -331,6 +368,19 @@ pub(crate) fn chapter_chunks(mut text: &str, max_chars: usize) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_exact_old_glossary_is_upgraded() {
+        let load = |text: &str| {
+            serde_json::from_value::<TranslatorConfig>(json!({"glossary": text})).unwrap()
+        };
+        let old = load(glossary::OLD_DEFAULT);
+        assert!(old.improve_in_background);
+        assert_eq!(old.glossary, glossary::DEFAULT);
+        for custom in ["", glossary::OLD_DEFAULT.trim_end(), "library = lib"] {
+            assert_eq!(load(custom).glossary, custom);
+        }
+    }
 
     #[test]
     fn long_chapters_are_split_at_paragraphs_and_utf8_boundaries() {

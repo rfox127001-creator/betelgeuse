@@ -175,6 +175,7 @@ impl SmartPdfReaderApp {
     }
 
     fn leave_tab(&mut self) {
+        self.stop_preparing();
         self.stop_read_aloud();
         let tab = &mut self.tabs[self.active_tab];
         // The inactive tab holds its geometry and selection. Raster pixels are rebuilt on return.
