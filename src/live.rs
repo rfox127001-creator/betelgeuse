@@ -1,7 +1,7 @@
 //! Shows each paragraph of a slow translation as soon as it is ready,
 //! and tells the translator which paragraph the reader is looking at.
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Grows with every change of any draft, so equal numbers mean equal contents.
@@ -18,7 +18,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Who translates. A stopped job that ends late must not touch the drafts of another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Job {
-    Page,
+    /// One page of one open book.
+    Page(u64),
     Queue,
     Background,
 }
@@ -48,6 +49,7 @@ impl Live {
             reading: self.reading.clone(),
             request: Mutex::default(),
             done: Mutex::default(),
+            total: AtomicUsize::new(0),
             ctx: ctx.clone(),
         });
         *lock(&self.current) = Some(live.clone());
@@ -94,6 +96,7 @@ pub struct LivePage {
     reading: Arc<Mutex<(usize, usize)>>,
     request: Mutex<Request>,
     done: Mutex<BTreeMap<usize, String>>,
+    total: AtomicUsize,
     ctx: eframe::egui::Context,
 }
 
@@ -124,6 +127,15 @@ impl LivePage {
             .map(|index| request.places.get(index).copied().unwrap_or(index))
             .position(|place| place >= paragraph)
             .unwrap_or(0)
+    }
+
+    /// How many paragraphs the request has. A page divided in another way cannot show them.
+    pub fn set_total(&self, total: usize) {
+        self.total.store(total, Ordering::Relaxed);
+    }
+
+    pub fn total(&self) -> usize {
+        self.total.load(Ordering::Relaxed)
     }
 
     pub fn ready(&self, index: usize, text: &str) {
@@ -167,7 +179,7 @@ mod tests {
     #[test]
     fn the_paragraph_being_read_comes_first() {
         let live = Live::default();
-        let page = live.begin(Job::Page, "book", 3, &Default::default());
+        let page = live.begin(Job::Page(1), "book", 3, &Default::default());
         assert_eq!(page.next([0, 1, 2, 3].into_iter()), 0);
         live.set_reading(3, 2);
         assert_eq!(page.next([0, 1, 2, 3].into_iter()), 2);
@@ -182,7 +194,7 @@ mod tests {
     fn ready_paragraphs_reach_their_own_place_and_page() {
         let live = Live::default();
         let old = live.begin(Job::Background, "book", 2, &Default::default());
-        let page = live.begin(Job::Page, "book", 2, &Default::default());
+        let page = live.begin(Job::Page(1), "book", 2, &Default::default());
         old.ready(0, "دیر");
         assert!(
             live.page("book", 1).is_none()
@@ -198,10 +210,11 @@ mod tests {
         assert!(shown[&5].starts_with("فصل 4. عدد") && shown[&5].contains("x²"));
         // The stopped background job of the same page ends late.
         live.end(Job::Background, Some(2));
-        live.end(Job::Page, Some(1));
+        live.end(Job::Page(1), Some(1));
+        live.end(Job::Page(2), Some(2));
         assert!(live.page("book", 2).is_some());
         assert!(page.revision() > old.revision());
-        live.end(Job::Page, Some(2));
+        live.end(Job::Page(1), Some(2));
         assert!(live.page("book", 2).is_none());
     }
 }

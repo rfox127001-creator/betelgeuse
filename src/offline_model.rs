@@ -27,6 +27,7 @@ const CONTEXT: usize = 2048;
 const MAX_CHARS: usize = 1_200;
 const TERM_BYTES: usize = 900;
 const KEPT_ANSWERS: usize = 2_000;
+const REQUEST: &str = "Translate the following text into Persian. Note that you must ONLY output the translated result without any additional explanation:\n\n";
 
 fn slots(cpus: usize) -> usize {
     match cpus {
@@ -204,15 +205,26 @@ fn files(
 /// Entries read in one place where models may be.
 const SEARCH_LIMIT: usize = 5_000;
 
-/// Sizes and paths, once the search has ended.
-pub type Search = std::sync::Arc<OnceLock<Vec<(u64, PathBuf)>>>;
+/// What the search found. A program is only offered: a file from a download folder
+/// must never start without the reader's choice.
+pub struct Found {
+    /// Sizes and paths.
+    pub models: Vec<(u64, PathBuf)>,
+    pub program: Option<PathBuf>,
+}
 
-/// Looks for translation models without holding up the window.
-pub fn search_models(ctx: &eframe::egui::Context) -> Search {
+pub type Search = std::sync::Arc<OnceLock<Found>>;
+
+/// Looks for models and `llama-server` without holding up the window.
+pub fn search(ctx: &eframe::egui::Context) -> Search {
     let (search, ctx) = (Search::default(), ctx.clone());
     let result = search.clone();
     std::thread::spawn(move || {
-        let _ = result.set(home().map_or_else(Vec::new, |home| find_models_in(&home)));
+        let home = home();
+        let _ = result.set(Found {
+            models: home.as_deref().map_or_else(Vec::new, find_models_in),
+            program: home.as_deref().and_then(find_program_in),
+        });
         ctx.request_repaint();
     });
     search
@@ -260,14 +272,7 @@ fn find_program_in(home: &Path) -> Option<PathBuf> {
 /// The chosen program, or the installed one when none was chosen.
 pub fn find_program(chosen: &str) -> Option<PathBuf> {
     match chosen.trim() {
-        "" => crate::tts::find_tool("llama-server").or_else(|| {
-            // Asked for every drawn frame of AI Setup, so the folders are read only once.
-            static FOUND: OnceLock<Option<PathBuf>> = OnceLock::new();
-            FOUND
-                .get_or_init(|| home().and_then(|home| find_program_in(&home)))
-                .clone()
-                .filter(|path| path.is_file())
-        }),
+        "" => crate::tts::find_tool("llama-server"),
         path => Some(PathBuf::from(path)).filter(|path| path.is_file()),
     }
 }
@@ -352,6 +357,11 @@ fn remembered(
             return Ok(answer.clone());
         }
         let answer = ask(json!([{ "role": "user", "content": key.1 }]))?;
+        // A useless answer must not come back when the reader tries again.
+        let piece = key.1.rsplit_once(REQUEST).map_or("", |(_, piece)| piece);
+        if answer.trim().is_empty() || endless(piece, &answer) {
+            return Ok(answer);
+        }
         let mut answers = answers();
         if answers.len() >= KEPT_ANSWERS {
             answers.clear();
@@ -359,6 +369,15 @@ fn remembered(
         answers.insert(key, answer.clone());
         Ok(answer)
     }
+}
+
+fn endless(piece: &str, answer: &str) -> bool {
+    answer.chars().count() > piece.chars().count() * 4 + 200
+}
+
+/// A test of the engine must really ask it.
+pub fn forget_answers() {
+    answers().clear();
 }
 
 type Answers = HashMap<(String, String), String>;
@@ -394,7 +413,7 @@ fn prompt(text: &str, terms: &[String]) -> String {
     if !request.is_empty() {
         request.push('\n');
     }
-    request.push_str("Translate the following text into Persian. Note that you must ONLY output the translated result without any additional explanation:\n\n");
+    request.push_str(REQUEST);
     request.push_str(text);
     request
 }
@@ -487,6 +506,10 @@ fn translate_parts(
         }
     }
 
+    if let Some(live) = live {
+        live.set_total(paragraphs.len());
+    }
+
     // Take work in order, but only lock the queue to claim a piece or save its answer.
     let count = workers.min(jobs.len());
     let queue = Mutex::new((jobs, &mut out, None, paragraphs));
@@ -503,7 +526,7 @@ fn translate_parts(
                 let result = translate_piece(&piece, &glossary.lines_for(&piece), cancelled, &ask);
                 let mut state = queue.lock().unwrap();
                 let error = match result {
-                    Ok(answer) if answer.chars().count() <= piece.chars().count() * 4 + 200 => {
+                    Ok(answer) if !endless(&piece, &answer) => {
                         // One paragraph stays one line, so blank lines keep separating paragraphs.
                         let line = answer.split_whitespace().collect::<Vec<_>>().join(" ");
                         // The original says more than an empty place, and keeps the others in order.
@@ -873,7 +896,7 @@ mod tests {
     #[test]
     fn paragraphs_are_shown_when_ready_and_the_open_one_is_first() {
         let shown = crate::live::Live::default();
-        let live = shown.begin(crate::live::Job::Page, "book", 1, &Default::default());
+        let live = shown.begin(crate::live::Job::Page(1), "book", 1, &Default::default());
         shown.set_reading(1, 3);
         let asked = Mutex::new(Vec::new());
         let text = "First.\n\n\n\n$ ls -la /tmp\n\nThird.\n\nFourth.";
@@ -973,6 +996,17 @@ mod tests {
             calls.fetch_add(1, Ordering::Relaxed);
             Ok("یک جمله.".to_owned())
         };
+        let endless = |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Ok("یک ".repeat(500))
+        };
+        for expected in [1, 2] {
+            let server = ("test-server", "endless");
+            let glossary = Glossary::default();
+            let error = translate_on_server(page, &glossary, &|| false, None, server, endless);
+            assert!(error.is_err() && calls.load(Ordering::Relaxed) >= expected);
+        }
+        calls.store(0, Ordering::Relaxed);
         for (model, expected) in [("small", 1), ("small", 1), ("large", 2)] {
             let server = ("test-server", model);
             let glossary = Glossary::default();

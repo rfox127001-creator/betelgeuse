@@ -1259,7 +1259,11 @@ impl SmartPdfReaderApp {
         let mut cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
         if target.cache_page && cfg.by_paragraph() {
             let book = target.path.to_string_lossy();
-            cfg.live = Some(self.live.begin(Job::Page, &book, target.page, ctx));
+            cfg.live =
+                Some(
+                    self.live
+                        .begin(Job::Page(target.document_id), &book, target.page, ctx),
+                );
         }
         let tx = self.bg_tx.clone();
         let ctx = ctx.clone();
@@ -1713,7 +1717,8 @@ impl SmartPdfReaderApp {
     fn apply_translation(&mut self, target: TranslationTarget, result: Result<String, String>) {
         let index = self.book_index(target.document_id);
         if target.cache_page {
-            self.live.end(Job::Page, Some(target.page));
+            self.live
+                .end(Job::Page(target.document_id), Some(target.page));
         }
         if let Some(index) = index {
             self.tabs[index].translating = false;

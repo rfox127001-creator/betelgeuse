@@ -20,7 +20,7 @@ const SAMPLE: &str =
 #[derive(Default)]
 pub struct AiSetup {
     /// Translation models found on this computer; `None` until AI Setup needs them.
-    found_models: Option<offline_model::Search>,
+    found: Option<offline_model::Search>,
     pub models: Vec<String>,
     pub note: String,
     pub busy: bool,
@@ -150,6 +150,7 @@ impl SmartPdfReaderApp {
         {
             let cfg = self.state.translator.clone();
             self.ai_job(ctx, move || {
+                offline_model::forget_answers();
                 let started = Instant::now();
                 AiSetupEvent::Tested(
                     translate_or_explain(&cfg, SAMPLE, false)
@@ -337,10 +338,10 @@ impl SmartPdfReaderApp {
 
     fn draw_offline_model(&mut self, ui: &mut egui::Ui) -> bool {
         // Looked up when this part opens, and again only when the reader asks.
-        let found_models = self
+        let search = self
             .ai_setup
-            .found_models
-            .get_or_insert_with(|| offline_model::search_models(ui.ctx()));
+            .found
+            .get_or_insert_with(|| offline_model::search(ui.ctx()));
         let translator = &mut self.state.translator;
         let mut changed = false;
         ui.small("Runs a translation model on this computer, without internet. It starts by itself and closes 5 minutes after the last page.");
@@ -363,12 +364,12 @@ impl SmartPdfReaderApp {
                 }
             }
         });
-        let models = found_models.get();
+        let models = search.get().map(|found| &found.models);
         if models.is_none() {
             ui.small("Looking for models on this computer…");
         } else if models.is_some_and(Vec::is_empty) {
             if ui.small_button("Look for models again").clicked() {
-                *found_models = offline_model::search_models(ui.ctx());
+                *search = offline_model::search(ui.ctx());
             }
         } else if let Some(models) = models {
             ui.horizontal_wrapped(|ui| {
@@ -403,6 +404,19 @@ impl SmartPdfReaderApp {
                 }
             }
         });
+        if let Some(program) = search
+            .get()
+            .and_then(|search| search.program.as_ref())
+            .filter(|_| !found)
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.small(format!("There is one at {}", program.display()));
+                if ui.button("Use it").clicked() {
+                    translator.offline_program = program.display().to_string();
+                    changed = true;
+                }
+            });
+        }
         changed |= ui
             .checkbox(
                 &mut translator.use_graphics_card,
@@ -413,7 +427,7 @@ impl SmartPdfReaderApp {
             ui.small("It is a free program, part of llama.cpp. Download it for your system, unpack it, and choose the file llama-server.");
             ui.hyperlink_to("Download llama.cpp", offline_model::PROGRAM_PAGE);
         }
-        ui.small("Any translation model in the GGUF format that knows English and Persian works. Example: Hy-MT3-1.8B (Q8, about 2 GB of free memory). Check the license of the model. The glossary below keeps technical words right.");
+        ui.small("Any translation model in the GGUF format that knows English and Persian works. Example: Hy-MT3-1.8B (about 2 GB of free memory). Check the license of the model. The glossary below keeps technical words right.");
         changed
     }
 

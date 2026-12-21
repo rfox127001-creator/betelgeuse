@@ -494,6 +494,7 @@ impl SmartPdfReaderApp {
             .and_then(|book| book.translations.get(&page));
         let live = key.as_ref().and_then(|key| self.live.page(key, page));
         let revision = live.as_ref().map_or(0, |live| live.revision());
+        let total = live.as_ref().map_or(0, |live| live.total());
         let ready = live.map(|live| live.paragraphs()).unwrap_or_default();
         // A new paragraph above the open one must not move the text under the reader's eyes.
         let anchor = tab
@@ -517,6 +518,8 @@ impl SmartPdfReaderApp {
                     let max_chars = (width / (size * 0.63)).floor() as usize;
                     let parts: Vec<_> = text.split("\n\n").collect();
                     let aligned = parts.len() == tab.page_text.split("\n\n").count();
+                    // Places in the text itself, so the reader's own scrolling does not count.
+                    let origin = ui.min_rect().top();
                     let mut tops = Vec::new();
                     for i in 0..=parts.len() {
                         if let (Some((id, aspect)), Some(figures)) = (&pdf, &tab.pdf_figures) {
@@ -538,9 +541,9 @@ impl SmartPdfReaderApp {
                         if i > 0 {
                             ui.add_space(size * 0.55);
                         }
-                        tops.push(ui.cursor().top() - ui.clip_rect().top());
+                        tops.push(ui.cursor().top() - origin);
                         // With other paragraph counts a new paragraph has no certain place.
-                        let new = ready.get(&i).filter(|_| aligned);
+                        let new = ready.get(&i).filter(|_| total == parts.len());
                         let part = new.map_or(*part, String::as_str);
                         for (rtl, line) in persian_bidi::format_persian_for_egui(part, max_chars) {
                             let alignment = if rtl {
@@ -573,14 +576,14 @@ impl SmartPdfReaderApp {
                         shift = tops.get(old.paragraph).map_or(0.0, |top| top - old.top);
                     }
                     let paragraph = tops
-                        .partition_point(|top| top - shift <= 0.0)
+                        .partition_point(|top| *top <= ui.clip_rect().top() - origin + shift)
                         .saturating_sub(1);
                     self.live.set_reading(page, paragraph);
                     next_anchor = Some(PersianAnchor {
                         page,
                         revision,
                         paragraph,
-                        top: tops.get(paragraph).map_or(0.0, |top| top - shift),
+                        top: tops.get(paragraph).copied().unwrap_or(0.0),
                     });
                 });
             if shift != 0.0 {
@@ -837,7 +840,8 @@ mod tests {
     fn a_new_paragraph_above_does_not_move_the_text_being_read() {
         use crate::{reader_canvas::PageLayout, storage::AppState, BookTab};
         let ctx = egui::Context::default();
-        let file = std::env::temp_dir().join("reader-persian-anchor.json");
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("state.json");
         let mut app = SmartPdfReaderApp::with_state(&ctx, AppState::default(), file);
         let mut tab = BookTab::new(1, &app.state);
         tab.current_book = Some("fixture.pdf".into());
@@ -895,6 +899,7 @@ mod tests {
         let live = app
             .live
             .begin(crate::live::Job::Background, "fixture.pdf", 1, &ctx);
+        live.set_total(60);
         live.ready(0, &"یک بند خیلی بلندتر از قبل ".repeat(30));
         let after = draw(&mut app, 0.0);
         let common: Vec<_> = before

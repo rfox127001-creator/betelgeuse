@@ -70,7 +70,7 @@ Betelgeuse never downloads anything by itself. The translation model and the Per
 Open **Study → AI Setup** (in a narrow window, Study is in the **Tools** menu).
 
 1. **An AI on this computer:** start Ollama or LM Studio and press **Find AI on this computer**.
-2. **An AI on your home network:** open **Address, key and model**, type the address, such as `http://server-name:8080`, then press **Load Models**.
+2. **An AI on your home network:** open **Address, key and model**, type the address, such as `http://server-name:8080`, then press **Load Models**. A translation model such as Hy-MT works paragraph by paragraph there too.
 3. **An internet service:** choose it from the list and enter your API key. The page text is sent to that service, and the service can charge for it.
 4. **LibreTranslate:** install it once with `pip install libretranslate`.
 5. **Built-in:** translates inside Betelgeuse, with nothing to install or start. A new installation begins with this choice.
@@ -79,9 +79,11 @@ Open **Study → AI Setup** (in a narrow window, Study is in the **Tools** menu)
    - For better Persian, choose a model file and `llama-server` as described below. The background checkbox is on by default. When both files are ready, Betelgeuse prepares quick translations of the current page and the next two, then improves them with the small model. This also works for EPUB chapters.
    - Changing pages or closing the book stops background work after the paragraphs already in progress. Only saved built-in translations are upgraded. Selected text is separate.
 6. **A small AI model without internet:** choose **Small AI model (offline, from a file)**.
-   - Choose a translation model in the GGUF format that knows English and Persian, for example Hy-MT3-1.8B. Models are not part of Betelgeuse and have their own licenses.
-   - Download [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) for your system, unpack it, and choose the file `llama-server`. If it is already in your `PATH`, Betelgeuse finds it.
-   - The model translates up to three paragraphs at once at low priority on the CPU. It uses half the logical CPUs, with at least one thread. No graphics card is needed.
+   - You need a translation model in the GGUF format that knows English and Persian, for example Hy-MT3-1.8B. Models are not part of Betelgeuse and have their own licenses. Betelgeuse lists the Hy-MT files it finds in `models`, `Downloads` and the folders of Hugging Face, LM Studio and Unsloth; press one to choose it. For another file, press **Choose model…**.
+   - Download [llama.cpp](https://github.com/ggml-org/llama.cpp/releases) for your system, unpack it, and choose the file `llama-server`. If it is in your `PATH`, Betelgeuse uses it. If it is only in `Downloads` or `llama.cpp` in your home folder, Betelgeuse shows where it is, and you decide with **Use it**.
+   - Each paragraph appears as soon as it is ready. The work starts with the paragraph at the top of your screen and follows you when you scroll. Paragraphs that are ready stay in memory until you close Betelgeuse, so turning pages does not lose them.
+   - No graphics card is needed. The model works at low priority and uses half the logical CPUs. If you have a separate graphics card with room for the whole model, Betelgeuse uses it, and returns to the CPU if the card fails. You can turn this off.
+   - A smaller file is faster but less exact. In our test with 16 paragraphs, two AI judges gave the 1.9 GB file about 7.1 of 10, the 1.5 GB file 6.9 and the 1.1 GB file 6.6.
    - A 2 GB model needs about 2 GB of free memory. It closes 5 minutes after the last page.
 
 You can read books without setting up translation. The built-in translator and the small offline model check new translations for missing numbers, code and sentences, unexpected characters and repeated text. The built-in translator retries only the affected sentence if a check fails or a protected word disappears. The small model tries a passage once more if a check fails or it misses at least two glossary terms. It keeps the better result. These checks leave saved pages alone.

@@ -753,7 +753,7 @@ mod tests {
             cfg.openai_model = env("LIVE_MODEL");
         }
         let shown = crate::live::Live::default();
-        let page = shown.begin(crate::live::Job::Page, "book", 1, &Default::default());
+        let page = shown.begin(crate::live::Job::Page(1), "book", 1, &Default::default());
         shown.set_reading(1, env("LIVE_READING").parse().unwrap_or(0));
         cfg.live = Some(page.clone());
         let started = std::time::Instant::now();
