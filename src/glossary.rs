@@ -233,6 +233,16 @@ pub struct Glossary {
     terms: Vec<(String, String)>,
 }
 
+/// `Iterator` or `Result` inside a sentence is a name from the code, not the ordinary word.
+fn is_name(text: &str, at: usize) -> bool {
+    let word = text[at..].split(|c: char| !c.is_alphanumeric()).next();
+    let mut letters = word.unwrap_or("").chars();
+    let capital = letters.next().is_some_and(char::is_uppercase)
+        && letters.next().is_some_and(char::is_lowercase);
+    let before = text[..at].trim_end_matches(|c: char| c.is_whitespace() || "\"'“‘(".contains(c));
+    capital && !before.is_empty() && !before.ends_with(['.', '!', '?', ':', '•', '—'])
+}
+
 impl Glossary {
     pub fn for_page(entries: &str, page: &str) -> Self {
         Self::parse(&selected(entries, topic(entries, page)))
@@ -261,7 +271,12 @@ impl Glossary {
         let mut at = 0;
         let mut word_start = true;
         while at < text.len() {
-            let found = word_start.then(|| self.term_at(&lower, at)).flatten();
+            let found = word_start
+                .then(|| self.term_at(&lower, at))
+                .flatten()
+                .filter(|(term, meaning, ..)| {
+                    term.contains(' ') || meaning.is_ascii() || !is_name(text, at)
+                });
             if let Some((term, meaning, plural, end)) = found {
                 let value = if plural {
                     plural_of(meaning)
@@ -340,6 +355,19 @@ fn plural_of(meaning: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_from_code_are_not_terms() {
+        let glossary = Glossary::parse("iterator = تکرارگر\ntrait = تریت\nrust = Rust");
+        assert_eq!(
+            glossary.lines_for("It returns impl Iterator<Item = User> in Rust."),
+            ["rust = Rust"]
+        );
+        assert_eq!(
+            glossary.lines_for("Iterators are lazy. Traits too.").len(),
+            2
+        );
+    }
 
     #[test]
     fn whole_terms_are_found_in_every_form() {
