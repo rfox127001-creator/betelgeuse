@@ -479,6 +479,11 @@ impl ChapterLayout {
                 }
                 FontId::proportional(key.font_size * scale)
             }
+            BlockKind::Paragraph | BlockKind::Quote
+                if crate::persian_bidi::needs_math_font(translation.unwrap_or(&block.text)) =>
+            {
+                FontId::monospace(key.font_size)
+            }
             BlockKind::Paragraph | BlockKind::Quote => FontId::proportional(key.font_size),
             BlockKind::Preformatted => FontId::new(key.font_size * 0.88, code_font_family()),
             BlockKind::Ornament => {
@@ -546,7 +551,15 @@ impl ChapterLayout {
         }
         let content_start = code_padding + if rtl { 0.0 } else { list_indent };
         let content_width = (key.width - list_indent - 2.0 * code_padding).max(1.0);
-        for source in translation.unwrap_or(&block.text).split('\n') {
+        let source = translation.unwrap_or(&block.text);
+        let visible;
+        let source = if source.contains('\u{2066}') {
+            visible = source.replace(['\u{2066}', '\u{2069}'], "");
+            &visible
+        } else {
+            source
+        };
+        for source in source.split('\n') {
             if preserve {
                 let line = code_line(
                     ctx,

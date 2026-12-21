@@ -408,6 +408,11 @@ fn load_spine<R: Read + Seek>(
             .map(|b| b.text.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
+        let text = if text.contains('\u{2066}') {
+            text.replace(['\u{2066}', '\u{2069}'], "")
+        } else {
+            text
+        };
         let word_count = text.split_whitespace().count();
         book.chapters.push(Chapter {
             blocks,
@@ -600,6 +605,259 @@ fn monospace_classes(css: &str) -> HashSet<String> {
     classes
 }
 
+fn grouped(s: &str) -> String {
+    let mut depth = 0;
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            '+' | '-' | '−' | '±' | '=' | '/' | '×' | '·' if depth == 0 && i > 0 => {
+                return format!("({s})")
+            }
+            _ => {}
+        }
+    }
+    s.into()
+}
+
+// A product in a denominator needs grouping (1/(2x)), while a
+// differential such as dx is read as a single operand.
+fn denominator(s: &str) -> String {
+    let mut chars = s.chars();
+    if let Some(first) = chars.next() {
+        let product = chars.any(|c| c.is_alphabetic() || matches!(c, '(' | '√'));
+        if product
+            && !matches!(first, '(' | '√')
+            && !(first == 'd' && s.chars().count() == 2)
+            && !s.contains(['+', '-', '/', '·', '×'])
+        {
+            return format!("({s})");
+        }
+    }
+    grouped(s)
+}
+
+fn script(s: &str, raised: bool) -> String {
+    let (plain, decorated) = if raised {
+        ("0123456789+-=()nixy", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾ⁿⁱˣʸ")
+    } else {
+        (
+            "0123456789+-=()aeioxhklmnpstuv",
+            "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎ₐₑᵢₒₓₕₖₗₘₙₚₛₜᵤᵥ",
+        )
+    };
+    if raised && s == "∘" {
+        return "°".into();
+    }
+    if matches!(s, "°" | "′") {
+        return s.into();
+    }
+    s.chars()
+        .map(|c| decorated.chars().nth(plain.find(c)?))
+        .collect::<Option<String>>()
+        .unwrap_or_else(|| format!("{}({s})", if raised { '^' } else { '_' }))
+}
+
+// Consume one TeX atom, or a sequence up to the closing brace. Bound nesting
+// because book content is untrusted. Leave unknown commands legible.
+fn tex_part(input: &mut &str, single: bool, depth: usize) -> String {
+    if depth > 48 {
+        return std::mem::take(input).to_owned();
+    }
+    let mut out = String::new();
+    while let Some(c) = input.chars().next() {
+        *input = &input[c.len_utf8()..];
+        match c {
+            '}' => break,
+            '{' => {
+                let value = tex_part(input, false, depth + 1);
+                if input.starts_with(['^', '_']) {
+                    out.push_str(&grouped(&value));
+                } else {
+                    out.push_str(&value);
+                }
+            }
+            '^' | '_' => out.push_str(&script(&tex_part(input, true, depth + 1), c == '^')),
+            '\\' => {
+                let end = input
+                    .find(|c: char| !c.is_ascii_alphabetic())
+                    .unwrap_or(input.len());
+                let (name, rest) = input.split_at(end);
+                *input = rest;
+                match name {
+                    "" => {
+                        if let Some(c) = input.chars().next() {
+                            *input = &input[c.len_utf8()..];
+                            match c {
+                                '\\' => out.push('\n'),
+                                ',' | ';' | '!' | ':' | ' ' => {}
+                                _ => out.push(c),
+                            }
+                        }
+                    }
+                    "begin" | "end" => {
+                        let env = tex_part(input, true, depth + 1);
+                        if name == "begin" && env == "array" {
+                            tex_part(input, true, depth + 1);
+                        }
+                        if matches!(
+                            env.as_str(),
+                            "matrix"
+                                | "pmatrix"
+                                | "bmatrix"
+                                | "vmatrix"
+                                | "Vmatrix"
+                                | "array"
+                                | "cases"
+                        ) {
+                            let (open, close) = match env.as_str() {
+                                "pmatrix" => ('(', ')'),
+                                "vmatrix" => ('|', '|'),
+                                "Vmatrix" => ('‖', '‖'),
+                                "cases" => ('{', '}'),
+                                _ => ('[', ']'),
+                            };
+                            out.push(if name == "begin" { open } else { close });
+                        }
+                    }
+                    "left" | "right" | "big" | "Big" | "tiny" | "Tiny" | "small" | "large"
+                    | "Large" | "underline" => {}
+                    "dot" | "ddot" => {
+                        out.push_str(&tex_part(input, true, depth + 1));
+                        out.push(if name == "dot" { '\u{307}' } else { '\u{308}' });
+                    }
+                    "unicode" => {
+                        let number = tex_part(input, true, depth + 1);
+                        if let Some(c) = u32::from_str_radix(number.trim_start_matches('x'), 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                        {
+                            out.push(c);
+                        }
+                    }
+                    "quad" | "qquad" => out.push(' '),
+                    "frac" | "dfrac" | "tfrac" => {
+                        let a = tex_part(input, true, depth + 1);
+                        let b = tex_part(input, true, depth + 1);
+                        out.push_str(&format!("{}/{}", grouped(&a), denominator(&b)));
+                    }
+                    "sqrt" => {
+                        if input.starts_with('[') {
+                            if let Some((root, rest)) = input[1..].split_once(']') {
+                                out.push_str(&script(root, true));
+                                *input = rest;
+                            }
+                        }
+                        let arg = tex_part(input, true, depth + 1);
+                        out.push('√');
+                        out.push_str(&denominator(&arg));
+                    }
+                    "text" | "textit" | "textrm" | "mathrm" | "operatorname" | "mathbf" => {
+                        *input = input.trim_start();
+                        if let Some((value, rest)) =
+                            input.strip_prefix('{').and_then(|v| v.split_once('}'))
+                        {
+                            out.push_str(value);
+                            *input = rest;
+                        } else {
+                            out.push_str(&tex_part(input, true, depth + 1));
+                        }
+                    }
+                    "sin" | "cos" | "tan" | "log" | "ln" | "sec" | "cot" | "arcsin" | "arccos"
+                    | "arctan" | "max" | "tanh" | "lim" | "cosh" | "sinh" => {
+                        out.push_str(name);
+                        out.push(' ');
+                    }
+                    _ => {
+                        let symbol = match name {
+                            "longleftarrow" => "←",
+                            "longrightarrow" => "→",
+                            "triangleleft" => "◁",
+                            "therefore" => "∴",
+                            "mp" => "∓",
+                            "iint" => "∫∫",
+                            "iiint" => "∫∫∫",
+                            "alpha" => "α",
+                            "beta" => "β",
+                            "gamma" => "γ",
+                            "delta" => "δ",
+                            "epsilon" | "varepsilon" => "ε",
+                            "theta" => "θ",
+                            "pi" => "π",
+                            "phi" | "varphi" => "φ",
+                            "sigma" => "σ",
+                            "omega" => "ω",
+                            "rho" => "ρ",
+                            "lambda" => "λ",
+                            "mu" => "μ",
+                            "nu" => "ν",
+                            "tau" => "τ",
+                            "eta" => "η",
+                            "psi" => "ψ",
+                            "xi" => "ξ",
+                            "chi" => "χ",
+                            "kappa" => "κ",
+                            "zeta" => "ζ",
+                            "Delta" => "Δ",
+                            "Sigma" => "Σ",
+                            "Omega" => "Ω",
+                            "Gamma" => "Γ",
+                            "int" => "∫",
+                            "sum" => "∑",
+                            "infty" => "∞",
+                            "partial" => "∂",
+                            "times" => "×",
+                            "div" => "÷",
+                            "cdot" => "·",
+                            "le" | "leq" => "≤",
+                            "ge" | "geq" => "≥",
+                            "ne" | "neq" => "≠",
+                            "approx" => "≈",
+                            "pm" => "±",
+                            "to" | "rightarrow" => "→",
+                            "circ" => "∘",
+                            "prime" => "′",
+                            "ldots" | "dots" => "…",
+                            "in" => "∈",
+                            "notin" => "∉",
+                            "subset" => "⊂",
+                            "subseteq" => "⊆",
+                            "cup" => "∪",
+                            "cap" => "∩",
+                            "forall" => "∀",
+                            "exists" => "∃",
+                            "emptyset" | "varnothing" => "∅",
+                            _ => {
+                                out.push('\\');
+                                name
+                            }
+                        };
+                        out.push_str(symbol);
+                    }
+                }
+            }
+            '&' => out.push_str("  "),
+            '~' => out.push(' '),
+            c if c.is_whitespace() => continue,
+            _ => out.push(c),
+        }
+        if single {
+            break;
+        }
+    }
+    out
+}
+
+fn tex_math(tex: &str) -> String {
+    let mut body = tex
+        .trim()
+        .trim_start_matches("\\(")
+        .trim_start_matches("\\[")
+        .trim_end_matches("\\)")
+        .trim_end_matches("\\]");
+    tex_part(&mut body, false, 0)
+}
+
 fn parse_xhtml(
     xml: &[u8],
     base: &str,
@@ -609,8 +867,9 @@ fn parse_xhtml(
     let mut stack = Vec::new();
     let mut skipped = 0;
     let mut svg = 0usize;
-    // Depth and separator for the two direct children of a MathML operator.
-    let mut operators = Vec::new();
+    // Depth and byte offsets for the two direct children of a MathML operator.
+    let mut operators: Vec<(usize, usize, [Option<usize>; 2])> = Vec::new();
+    let mut math_start = None;
     let mut kind = BlockKind::Paragraph;
     let mut text = String::new();
     let mut direction = None;
@@ -663,6 +922,8 @@ fn parse_xhtml(
             }
             let ignore = skipped > 0
                 || matches!(tag.as_str(), "head" | "script" | "style" | "template")
+                || (math_start.is_some()
+                    && matches!(tag.as_str(), "annotation" | "annotation-xml"))
                 || attr(&attrs, "hidden").is_some()
                 || attr(&attrs, "aria-hidden") == Some("true");
             if !ignore && tag == "svg" {
@@ -742,31 +1003,42 @@ fn parse_xhtml(
                         '\u{2028}'
                     }),
                     "td" | "th" => text.push(' '),
-                    "msup" | "msub" | "mfrac" if svg == 0 => {
-                        text.push('(');
-                        let separator = match tag.as_str() {
-                            "msup" => ")^(",
-                            "msub" => ")_(",
-                            _ => ")/(",
-                        };
-                        operators.push((stack.len(), Some(separator)));
+                    "math" if svg == 0 => {
+                        math_start = Some((text.len(), attr(&attrs, "display") == Some("block")))
                     }
-                    // A formula inside a sentence belongs to the sentence.
-                    "img" if attr(&attrs, "data-tex").is_some() => {
-                        let tex = attr(&attrs, "data-tex").unwrap_or("").trim();
-                        let tex = ["\\(", "\\["]
-                            .iter()
-                            .find_map(|open| tex.strip_prefix(open))
-                            .map_or(tex, |tex| {
-                                tex.trim_end_matches("\\)").trim_end_matches("\\]")
+                    "mtr" if math_start.is_some() => text.push_str("\n["),
+                    "mfenced" if math_start.is_some() => text.push('('),
+                    "msup" | "msub" | "msubsup" | "mfrac" | "msqrt" | "mroot" if svg == 0 => {
+                        operators.push((stack.len(), text.len(), [None; 2]))
+                    }
+                    "img" if attr(&attrs, "data-tex").is_some_and(|t| !t.trim().is_empty()) => {
+                        let tex = attr(&attrs, "data-tex").unwrap();
+                        let value = tex_math(tex);
+                        if value.is_empty() {
+                            text.push_str(attr(&attrs, "alt").unwrap_or(tex));
+                        } else if tex.trim_start().starts_with("\\[")
+                            || tex.contains("\\begin")
+                            || value.contains('\n')
+                            || value.len() > 160
+                        {
+                            flush(
+                                &mut blocks,
+                                &mut text,
+                                kind.clone(),
+                                direction,
+                                items.last_mut(),
+                            );
+                            blocks.push(Block {
+                                kind: BlockKind::Preformatted,
+                                text: value.trim().to_owned(),
+                                rtl: Some(false),
+                                list: None,
                             });
-                        let tex = tex
-                            .strip_prefix('{')
-                            .and_then(|tex| tex.strip_suffix('}'))
-                            .unwrap_or(tex);
-                        text.push(' ');
-                        text.push_str(tex);
-                        text.push(' ');
+                        } else {
+                            text.push_str(" \u{2066}");
+                            text.push_str(&value);
+                            text.push_str("\u{2069} ");
+                        }
                     }
                     "img" | "image" => {
                         flush(
@@ -823,9 +1095,73 @@ fn parse_xhtml(
                 }
                 if !ignore {
                     match tag.as_str() {
-                        "msup" | "msub" | "mfrac" if svg == 0 => {
-                            operators.pop();
-                            text.push(')');
+                        "msup" | "msub" | "msubsup" | "mfrac" | "msqrt" | "mroot" if svg == 0 => {
+                            if let Some((_, start, split)) = operators.pop() {
+                                if let Some(value) = text.get(start..) {
+                                    let pos = split[0].unwrap_or(text.len());
+                                    let Some((a, b)) =
+                                        value.split_at_checked(pos.saturating_sub(start))
+                                    else {
+                                        return;
+                                    };
+                                    let (a, b) = (a.trim(), b.trim());
+                                    let result = match tag.as_str() {
+                                        "mfrac" => format!("{}/{}", grouped(a), denominator(b)),
+                                        "msqrt" => format!("√{}", denominator(value.trim())),
+                                        "mroot" => {
+                                            format!("{}√{}", script(b, true), denominator(a))
+                                        }
+                                        "msubsup" => {
+                                            let middle = split[1].unwrap_or(text.len());
+                                            let Some(sub) = text.get(pos..middle) else {
+                                                return;
+                                            };
+                                            format!(
+                                                "{}{}{}",
+                                                grouped(a),
+                                                script(sub.trim(), false),
+                                                script(text[middle..].trim(), true)
+                                            )
+                                        }
+                                        _ => format!("{}{}", grouped(a), script(b, tag == "msup")),
+                                    };
+                                    text.truncate(start);
+                                    text.push_str(&result);
+                                }
+                            }
+                        }
+                        "mtd" if math_start.is_some() => text.push_str("  "),
+                        "mtr" if math_start.is_some() => {
+                            text.truncate(text.trim_end().len());
+                            text.push(']');
+                        }
+                        "mfenced" if math_start.is_some() => text.push(')'),
+                        "math" if svg == 0 => {
+                            if let Some((start, display)) = math_start.take() {
+                                if let Some(value) = text.get(start..) {
+                                    let value = value.trim().to_owned();
+                                    text.truncate(start);
+                                    if display || value.contains('\n') || value.len() > 160 {
+                                        flush(
+                                            &mut blocks,
+                                            &mut text,
+                                            kind.clone(),
+                                            direction,
+                                            items.last_mut(),
+                                        );
+                                        blocks.push(Block {
+                                            kind: BlockKind::Preformatted,
+                                            text: value,
+                                            rtl: Some(false),
+                                            list: None,
+                                        });
+                                    } else {
+                                        text.push('\u{2066}');
+                                        text.push_str(&value);
+                                        text.push('\u{2069}');
+                                    }
+                                }
+                            }
                         }
                         "svg" => svg = svg.saturating_sub(1),
                         "li" => {
@@ -837,17 +1173,21 @@ fn parse_xhtml(
                         _ => {}
                     }
                 }
-                if let Some((depth, separator)) = operators.last_mut() {
+                if let Some((depth, _, split)) = operators.last_mut() {
                     if !ignore && *depth == stack.len() {
-                        if let Some(symbol) = separator.take() {
-                            text.push_str(symbol);
+                        if let Some(slot) = split.iter_mut().find(|slot| slot.is_none()) {
+                            *slot = Some(text.len());
                         }
                     }
                 }
                 direction = previous_dir;
             }
         }
-        Xml::Text(value) if skipped == 0 && svg == 0 => text.push_str(&value),
+        Xml::Text(value) if skipped == 0 && svg == 0 => text.push_str(if math_start.is_some() {
+            value.trim()
+        } else {
+            &value
+        }),
         _ => {}
     });
     flush(&mut blocks, &mut text, kind, direction, items.last_mut());
@@ -1022,14 +1362,31 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     #[test]
+    fn common_tex_uses_mathematical_glyphs() {
+        assert_eq!(
+            tex_math(r"\(\dfrac{d y}{d x}\leq\sqrt{x^{2}+a_n}\)"),
+            "dy/dx≤√(x²+aₙ)"
+        );
+        assert_eq!(tex_math(r"\int \theta^2"), "∫θ²");
+        assert_eq!(tex_math(r"\frac{a+b}{c}"), "(a+b)/c");
+        assert_eq!(tex_math(r"\frac{1}{2x}"), "1/(2x)");
+        assert_eq!(tex_math(r"{a+b}^{2}"), "(a+b)²");
+        let xml=br#"<p>Before<img data-tex="\[\begin{matrix}a &amp; b \\ c &amp; d\end{matrix}\]"/>After</p>"#;
+        let blocks = parse_xhtml(xml, "chapter.xhtml", |_, _| {}).unwrap();
+        assert_eq!(blocks[1].kind, BlockKind::Preformatted);
+        assert_eq!(blocks[1].rtl, Some(false));
+        assert_eq!(blocks[1].text, "[a  b\nc  d]");
+    }
+
+    #[test]
     fn inline_formulas_keep_operators_and_group_nested_arguments() {
         let xml = br#"<p>Area <math><msup><mi>x</mi><mn>2</mn></msup></math>.</p>
             <p><math><mfrac><msub><mi>x</mi><mi>i</mi></msub><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow></mfrac></math></p>
             <p>See <img data-tex="\(a+b\)"/> here.</p>"#;
         let blocks = parse_xhtml(xml, "chapter.xhtml", |_, _| {}).unwrap();
-        assert_eq!(blocks[0].text, "Area (x)^(2).");
-        assert_eq!(blocks[1].text, "((x)_(i))/(a+b)");
-        assert_eq!(blocks[2].text, "See a+b here.");
+        assert_eq!(blocks[0].text, "Area \u{2066}x²\u{2069}.");
+        assert_eq!(blocks[1].text, "\u{2066}xᵢ/(a+b)\u{2069}");
+        assert_eq!(blocks[2].text, "See \u{2066}a+b\u{2069} here.");
     }
 
     #[test]

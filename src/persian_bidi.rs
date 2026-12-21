@@ -165,12 +165,14 @@ pub fn shape_persian_logical(input: &str) -> String {
     out
 }
 
+// Hack is in the existing monospace fallback list and has the logic and
+// set operators missing from the proportional faces.
+pub(crate) fn needs_math_font(line: &str) -> bool {
+    line.contains(|c: char| "∈∉∅∪∩⊂⊆⇒⇔∀∃∧∨".contains(c))
+}
+
 fn is_ltr_token_char(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-        || matches!(
-            c,
-            '_' | '/' | '\\' | '@' | '#' | '$' | '%' | '+' | '=' | '~'
-        )
+    !is_persian_arabic(c) && (c.is_alphanumeric() || matches!(c, '∫' | '√' | '∞' | '∂' | '∑' | '∅'))
 }
 
 /// Converts one logical line into visual LTR-printable string for `egui`,
@@ -191,50 +193,60 @@ pub fn reorder_line_for_egui(line: &str) -> String {
 
 /// Reorders shaped characters while keeping the original token attached to each glyph.
 pub(crate) fn reorder_runs<T: Copy>(chars: &[(char, T)]) -> Vec<(char, T)> {
-    let ch = |i: usize| chars[i].0;
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let start = i;
-        let ltr = is_ltr_token_char(ch(i));
-        i += 1;
-        if ltr {
-            while i < chars.len() {
-                if is_ltr_token_char(ch(i)) {
-                    i += 1;
-                } else if matches!(ch(i), ' ' | '-' | '.' | ':' | ',' | '(' | ')') {
-                    let mut j = i + 1;
-                    while j < chars.len() && ch(j) == ' ' {
-                        j += 1;
-                    }
-                    if j < chars.len() && is_ltr_token_char(ch(j)) {
-                        i += 1;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        } else {
-            while i < chars.len() && !is_ltr_token_char(ch(i)) {
-                i += 1;
-            }
-        }
-        runs.push((ltr, start..i));
-    }
+    // Keep punctuation attached to Latin and mathematical runs, including
+    // both ends of a bracketed expression. Tags still identify source words.
     let mut visual = Vec::with_capacity(chars.len());
-    for (ltr, span) in runs.into_iter().rev() {
-        if ltr {
-            visual.extend_from_slice(&chars[span]);
+    let mut end = chars.len();
+    while end > 0 {
+        let (c, tag) = chars[end - 1];
+        if is_persian_arabic(c) || c.is_whitespace() || ".,;:!?".contains(c) {
+            visual.push((c, tag));
+            end -= 1;
+            continue;
+        }
+        let mut start = end - 1;
+        while start > 0 && !is_persian_arabic(chars[start - 1].0) {
+            start -= 1;
+        }
+        while start < end && chars[start].0.is_whitespace() {
+            start += 1;
+        }
+        let mut first = start;
+        let mut last = end;
+        // A bracket that belongs to Persian prose is not part of a
+        // neighboring Latin run. Paired brackets around code stay intact.
+        while first < last && (")]}»".contains(chars[first].0) || chars[first].0.is_whitespace()) {
+            first += 1;
+        }
+        while last > first
+            && ("([{«".contains(chars[last - 1].0) || chars[last - 1].0.is_whitespace())
+        {
+            last -= 1;
+        }
+        let run = &chars[first..last];
+        if run.iter().any(|&(c, _)| is_ltr_token_char(c)) {
+            visual.extend(
+                chars[last..end]
+                    .iter()
+                    .rev()
+                    .map(|&(c, tag)| (mirror_bracket(c), tag)),
+            );
+            visual.extend_from_slice(run);
+            visual.extend(
+                chars[start..first]
+                    .iter()
+                    .rev()
+                    .map(|&(c, tag)| (mirror_bracket(c), tag)),
+            );
         } else {
             visual.extend(
-                chars[span]
+                chars[start..end]
                     .iter()
                     .rev()
                     .map(|&(ch, tag)| (mirror_bracket(ch), tag)),
             );
         }
+        end = start;
     }
     visual
 }
@@ -297,6 +309,15 @@ mod tests {
 
         let lam_alef = shape_persian_logical("سلام");
         assert!(lam_alef.contains('\u{FEFC}')); // final Lam-Alef
+    }
+
+    #[test]
+    fn mixed_punctuation_stays_with_code() {
+        for snippet in ["(/dev/random)", "-l", "[f(x) + 1]", "√(x² + θ)", "xₙ ≤ y"] {
+            assert!(reorder_line_for_egui(&format!("برای {snippet} استفاده")).contains(snippet));
+        }
+        let line = reorder_line_for_egui("برای Linux (نمونه) استفاده");
+        assert!(line.contains(&format!("({}) Linux", reorder_line_for_egui("نمونه"))));
     }
 
     #[test]

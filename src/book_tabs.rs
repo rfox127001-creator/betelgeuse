@@ -69,8 +69,18 @@ pub(super) struct BookTab {
 }
 
 impl BookTab {
+    pub(super) fn ready_pdf_text(&self, page: usize) -> Option<&str> {
+        (self.epub.is_none()
+            && self.page_text_for_page == page
+            && self.extracted_text_ready
+            && self.word_cache.contains_key(&page))
+        .then_some(&self.page_text)
+        .map(String::as_str)
+    }
+
     pub(super) fn apply_page_text(&mut self, text: String) {
         self.extracted_text_ready = true;
+        self.pdf_figures = None;
         if self.selected_text.is_empty()
             && (self.selection_text.is_empty() || self.selection_text == self.page_text)
         {
