@@ -723,10 +723,34 @@ mod tests {
             cfg.offline_model = env("LIVE_GGUF");
             cfg.offline_program = env("LIVE_LLAMA");
         }
+        let shown = crate::live::Live::default();
+        let page = shown.begin(crate::live::Job::Page, "book", 1, &Default::default());
+        shown.set_reading(1, env("LIVE_READING").parse().unwrap_or(0));
+        cfg.live = Some(page.clone());
         let started = std::time::Instant::now();
-        let text = translate_chapter(&cfg, chapter, || false, false)
-            .unwrap()
-            .unwrap();
+        let text = std::thread::scope(|scope| {
+            let work = scope.spawn(|| translate_chapter(&cfg, chapter, || false, false));
+            let mut seen = 0;
+            while !work.is_finished() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                let ready = page.paragraphs();
+                if ready.len() > seen {
+                    seen = ready.len();
+                    let places: Vec<_> = ready.keys().collect();
+                    println!("{:?}: {seen} ready {places:?}", started.elapsed());
+                }
+            }
+            work.join().unwrap()
+        })
+        .unwrap()
+        .unwrap();
+        // What was shown early is what is saved.
+        let saved: Vec<_> = chapter.translations(&text).unwrap();
+        for (place, (block, _)) in written_blocks(chapter).enumerate() {
+            if let (Some(early), Some(saved)) = (page.paragraphs().get(&place), saved[block]) {
+                assert_eq!(early, saved);
+            }
+        }
         println!(
             "{} blocks, {:?}, matched: {}",
             chapter.blocks.len(),

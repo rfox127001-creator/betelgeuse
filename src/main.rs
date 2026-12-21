@@ -52,6 +52,7 @@ use eye_care::{
     apply_egui_theme, apply_eye_care_buffer, display_palette, local_hour, EyeCareProfile, EyeTone,
     PresetChoice, Sharpness, ThemePalette, SENSITIVE_PRESETS,
 };
+use live::Job;
 use pdf_engine::{
     extract_page_text, extract_page_words, extract_toc, inspect_pdf, render_pdf_page_raw,
     render_pdf_thumbnail, search_pdf_pages, CropBounds, PdfMetadata, RawRenderedPage, TocEntry,
@@ -1054,6 +1055,7 @@ impl SmartPdfReaderApp {
     }
 
     fn stop_preparing(&mut self) {
+        self.live.end(Job::Background, None);
         self.prepare_pages.clear();
         if let Some(cancel) = &self.preparing {
             cancel.store(true, Ordering::Relaxed);
@@ -1102,7 +1104,10 @@ impl SmartPdfReaderApp {
         }
         cfg.backend = backend;
         if backend == TranslatorBackend::OfflineModel {
-            cfg.live = Some(self.live.begin(&path.to_string_lossy(), page, ctx));
+            cfg.live = Some(
+                self.live
+                    .begin(Job::Background, &path.to_string_lossy(), page, ctx),
+            );
         }
         let previous = book.translations.get(&page).cloned();
         let pdf_text = book
@@ -1145,9 +1150,7 @@ impl SmartPdfReaderApp {
         result: Result<Option<String>, String>,
     ) {
         self.preparation_thread = None;
-        if self.translation_queue.is_none() {
-            self.live.end(Some(page));
-        }
+        self.live.end(Job::Background, Some(page));
         // Keep the worker slot until even a cancelled job has finished.
         let Some(cancelled) = self.preparing.take() else {
             return;
@@ -1256,7 +1259,7 @@ impl SmartPdfReaderApp {
         let mut cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
         if target.cache_page && cfg.backend == TranslatorBackend::OfflineModel {
             let book = target.path.to_string_lossy();
-            cfg.live = Some(self.live.begin(&book, target.page, ctx));
+            cfg.live = Some(self.live.begin(Job::Page, &book, target.page, ctx));
         }
         let tx = self.bg_tx.clone();
         let ctx = ctx.clone();
@@ -1331,7 +1334,8 @@ impl SmartPdfReaderApp {
                 &cancelled,
                 |page| {
                     if cfg.backend == TranslatorBackend::OfflineModel {
-                        cfg.live = Some(live.begin(&path.to_string_lossy(), page, &ctx));
+                        cfg.live =
+                            Some(live.begin(Job::Queue, &path.to_string_lossy(), page, &ctx));
                     }
                     translate_page(
                         &cfg,
@@ -1364,7 +1368,7 @@ impl SmartPdfReaderApp {
         };
         match update {
             QueueUpdate::Page(page, result) => {
-                self.live.end(Some(page));
+                self.live.end(Job::Queue, Some(page));
                 queue.done += 1;
                 if let Some(output) = result {
                     let book = self.state.books.entry(queue.key.clone()).or_default();
@@ -1391,7 +1395,7 @@ impl SmartPdfReaderApp {
             }
             QueueUpdate::Failed(_) => queue.done += 1,
             QueueUpdate::Finished { cancelled, error } => {
-                self.live.end(None);
+                self.live.end(Job::Queue, None);
                 queue.finished = Some((cancelled, error));
             }
         }
@@ -1709,7 +1713,7 @@ impl SmartPdfReaderApp {
     fn apply_translation(&mut self, target: TranslationTarget, result: Result<String, String>) {
         let index = self.book_index(target.document_id);
         if target.cache_page {
-            self.live.end(Some(target.page));
+            self.live.end(Job::Page, Some(target.page));
         }
         if let Some(index) = index {
             self.tabs[index].translating = false;

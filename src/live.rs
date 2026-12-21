@@ -1,10 +1,26 @@
 //! Shows each paragraph of a slow translation as soon as it is ready,
 //! and tells the translator which paragraph the reader is looking at.
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+/// Grows with every change of any draft, so equal numbers mean equal contents.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+fn change() -> u64 {
+    CHANGES.fetch_add(1, Ordering::Relaxed) + 1
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// Who translates. A stopped job that ends late must not touch the drafts of another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Job {
+    Page,
+    Queue,
+    Background,
 }
 
 /// One per window. It knows the page being translated now.
@@ -17,8 +33,16 @@ pub struct Live {
 
 impl Live {
     /// A late answer for an earlier page goes to that page's own copy, never to this one.
-    pub fn begin(&self, book: &str, page: usize, ctx: &eframe::egui::Context) -> Arc<LivePage> {
+    pub fn begin(
+        &self,
+        job: Job,
+        book: &str,
+        page: usize,
+        ctx: &eframe::egui::Context,
+    ) -> Arc<LivePage> {
         let live = Arc::new(LivePage {
+            job,
+            revision: AtomicU64::new(change()),
             book: book.to_owned(),
             page,
             reading: self.reading.clone(),
@@ -30,9 +54,13 @@ impl Live {
         live
     }
 
-    pub fn end(&self, page: Option<usize>) {
+    /// Removes the drafts of this job, of one page or of any.
+    pub fn end(&self, job: Job, page: Option<usize>) {
         let mut current = lock(&self.current);
-        if page.is_none_or(|page| current.as_ref().is_some_and(|live| live.page == page)) {
+        if current
+            .as_ref()
+            .is_some_and(|live| live.job == job && page.is_none_or(|page| live.page == page))
+        {
             *current = None;
         }
     }
@@ -59,6 +87,8 @@ struct Request {
 
 #[derive(Debug)]
 pub struct LivePage {
+    job: Job,
+    revision: AtomicU64,
     book: String,
     page: usize,
     reading: Arc<Mutex<(usize, usize)>>,
@@ -105,13 +135,18 @@ impl LivePage {
             },
             _ => text.to_owned(),
         };
-        let place = request.places.get(index).copied().unwrap_or(index);
+        let place = match request.places.get(index) {
+            Some(place) => *place,
+            None if request.places.is_empty() => index,
+            None => return,
+        };
         let text = match request.labels.get(&place) {
             Some(label) => format!("{label} {text}"),
             None => text,
         };
         drop(request);
         lock(&self.done).insert(place, text);
+        self.revision.store(change(), Ordering::Release);
         self.ctx.request_repaint();
     }
 
@@ -119,8 +154,9 @@ impl LivePage {
         lock(&self.done).clone()
     }
 
-    pub fn count(&self) -> usize {
-        lock(&self.done).len()
+    /// Read this before `paragraphs`: then nothing new can be missed.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
     }
 }
 
@@ -131,7 +167,7 @@ mod tests {
     #[test]
     fn the_paragraph_being_read_comes_first() {
         let live = Live::default();
-        let page = live.begin("book", 3, &Default::default());
+        let page = live.begin(Job::Page, "book", 3, &Default::default());
         assert_eq!(page.next([0, 1, 2, 3].into_iter()), 0);
         live.set_reading(3, 2);
         assert_eq!(page.next([0, 1, 2, 3].into_iter()), 2);
@@ -145,10 +181,14 @@ mod tests {
     #[test]
     fn ready_paragraphs_reach_their_own_place_and_page() {
         let live = Live::default();
-        let old = live.begin("book", 1, &Default::default());
-        let page = live.begin("book", 2, &Default::default());
+        let old = live.begin(Job::Background, "book", 2, &Default::default());
+        let page = live.begin(Job::Page, "book", 2, &Default::default());
         old.ready(0, "دیر");
-        assert!(live.page("book", 1).is_none() && live.page("other", 2).is_none());
+        assert!(
+            live.page("book", 1).is_none()
+                && page.paragraphs().is_empty()
+                && live.page("other", 2).is_none()
+        );
         page.set_labels([(5, "فصل 4.".to_owned())].into());
         page.set_places(&[3, 5]);
         page.set_formulas(vec![vec![], vec!["x²".into()]]);
@@ -156,9 +196,12 @@ mod tests {
         let shown = live.page("book", 2).unwrap().paragraphs();
         assert_eq!(shown.len(), 1);
         assert!(shown[&5].starts_with("فصل 4. عدد") && shown[&5].contains("x²"));
-        live.end(Some(1));
+        // The stopped background job of the same page ends late.
+        live.end(Job::Background, Some(2));
+        live.end(Job::Page, Some(1));
         assert!(live.page("book", 2).is_some());
-        live.end(Some(2));
+        assert!(page.revision() > old.revision());
+        live.end(Job::Page, Some(2));
         assert!(live.page("book", 2).is_none());
     }
 }

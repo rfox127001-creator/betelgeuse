@@ -20,8 +20,8 @@ pub struct EpubView {
     layout: Option<ChapterLayout>,
     paired: Option<ChapterLayout>,
     saved: Option<String>,
-    /// How many paragraphs of a running translation are in the layout.
-    live: usize,
+    /// Which state of a running translation is in the layout; 0 without one.
+    live: u64,
     offset: f32,
     pub(super) textures: Textures,
     pub pending_fraction: Option<f32>,
@@ -159,13 +159,13 @@ impl SmartPdfReaderApp {
         });
         let saved = second.and_then(|_| self.state.books.get(&book_key)?.translations.get(&page));
         let live = second.and_then(|_| self.live.page(&book_key, page));
-        let live_count = live.as_ref().map_or(0, |live| live.count());
+        let revision = live.as_ref().map_or(0, |live| live.revision());
         let tab = &mut self.tabs[self.active_tab];
         let view = &mut tab.epub_view;
         if view.layout.as_ref().map(|l| l.key) != Some(key)
             || view.paired.as_ref().map(|l| l.key) != second
             || view.saved.as_ref() != saved
-            || view.live != live_count
+            || view.live != revision
         {
             let ready = live.map(|live| live.paragraphs()).unwrap_or_default();
             let mut mapped = saved.and_then(|text| chapter.translations(text));
@@ -202,7 +202,7 @@ impl SmartPdfReaderApp {
             view.layout = Some(layout);
             view.paired = paired;
             view.saved = saved.cloned();
-            view.live = ready.len();
+            view.live = revision;
             tab.selection_popup = None;
         }
         self.tabs[self.active_tab].pending_scroll_to_page = None;

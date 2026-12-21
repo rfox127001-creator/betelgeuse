@@ -20,7 +20,7 @@ const SAMPLE: &str =
 #[derive(Default)]
 pub struct AiSetup {
     /// Translation models found on this computer; `None` until AI Setup needs them.
-    found_models: Option<Vec<std::path::PathBuf>>,
+    found_models: Option<offline_model::Search>,
     pub models: Vec<String>,
     pub note: String,
     pub busy: bool,
@@ -340,7 +340,7 @@ impl SmartPdfReaderApp {
         let found_models = self
             .ai_setup
             .found_models
-            .get_or_insert_with(offline_model::find_models);
+            .get_or_insert_with(|| offline_model::search_models(ui.ctx()));
         let translator = &mut self.state.translator;
         let mut changed = false;
         ui.small("Runs a translation model on this computer, without internet. It starts by itself and closes 5 minutes after the last page.");
@@ -363,21 +363,23 @@ impl SmartPdfReaderApp {
                 }
             }
         });
-        if found_models.is_empty() {
+        let models = found_models.get();
+        if models.is_none() {
+            ui.small("Looking for models on this computer…");
+        } else if models.is_some_and(Vec::is_empty) {
             if ui.small_button("Look for models again").clicked() {
-                *found_models = offline_model::find_models();
+                *found_models = offline_model::search_models(ui.ctx());
             }
-        } else {
+        } else if let Some(models) = models {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Found on this computer:");
-                for file in found_models.iter() {
+                for (size, file) in models {
                     let path = file.display().to_string();
                     let selected = translator.offline_model == path;
-                    let size = std::fs::metadata(file).map_or(0, |file| file.len());
                     let label = format!(
                         "{} ({:.1} GB)",
                         offline_model::name(file),
-                        size as f64 / 1e9
+                        *size as f64 / 1e9
                     );
                     if ui.selectable_label(selected, label).clicked() && !selected {
                         translator.offline_model = path;
@@ -522,6 +524,7 @@ impl SmartPdfReaderApp {
                     .clicked()
                 {
                     queue.cancelled.store(true, Ordering::Relaxed);
+                    self.live.end(crate::live::Job::Queue, None);
                 }
             });
             return;

@@ -174,15 +174,26 @@ const PROGRAM_FOLDERS: &[&str] = &[
 ];
 
 /// Collects files below a folder, without following links to folders.
-fn files(folder: &Path, depth: usize, wanted: &dyn Fn(&str) -> bool, out: &mut Vec<PathBuf>) {
+/// `left` limits the work, because a home folder can be enormous.
+fn files(
+    folder: &Path,
+    depth: usize,
+    left: &mut usize,
+    wanted: &dyn Fn(&str) -> bool,
+    out: &mut Vec<PathBuf>,
+) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
-    for entry in entries.flatten().take(5_000) {
+    for entry in entries.flatten() {
+        if *left == 0 {
+            return;
+        }
+        *left -= 1;
         let path = entry.path();
         if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             if depth > 0 {
-                files(&path, depth - 1, wanted, out);
+                files(&path, depth - 1, left, wanted, out);
             }
         } else if wanted(&entry.file_name().to_string_lossy()) && path.is_file() {
             out.push(path);
@@ -190,20 +201,34 @@ fn files(folder: &Path, depth: usize, wanted: &dyn Fn(&str) -> bool, out: &mut V
     }
 }
 
-/// Translation models on this computer, the most exact one first. Files above four
-/// gigabytes are left out, because they are too slow for an ordinary computer.
-pub fn find_models() -> Vec<PathBuf> {
-    home().map_or_else(Vec::new, |home| find_models_in(&home))
+/// Entries read in one place where models may be.
+const SEARCH_LIMIT: usize = 5_000;
+
+/// Sizes and paths, once the search has ended.
+pub type Search = std::sync::Arc<OnceLock<Vec<(u64, PathBuf)>>>;
+
+/// Looks for translation models without holding up the window.
+pub fn search_models(ctx: &eframe::egui::Context) -> Search {
+    let (search, ctx) = (Search::default(), ctx.clone());
+    let result = search.clone();
+    std::thread::spawn(move || {
+        let _ = result.set(home().map_or_else(Vec::new, |home| find_models_in(&home)));
+        ctx.request_repaint();
+    });
+    search
 }
 
-fn find_models_in(home: &Path) -> Vec<PathBuf> {
+/// The most exact model first. Files above four gigabytes are left out,
+/// because they are too slow for an ordinary computer.
+fn find_models_in(home: &Path) -> Vec<(u64, PathBuf)> {
     let wanted = |name: &str| {
         let name = name.to_lowercase();
         name.starts_with("hy-mt") && name.ends_with(".gguf")
     };
     let mut found = Vec::new();
     for folder in MODEL_FOLDERS {
-        files(&home.join(folder), 4, &wanted, &mut found);
+        let mut left = SEARCH_LIMIT;
+        files(&home.join(folder), 4, &mut left, &wanted, &mut found);
     }
     let mut found: Vec<(u64, PathBuf)> = found
         .into_iter()
@@ -211,9 +236,8 @@ fn find_models_in(home: &Path) -> Vec<PathBuf> {
         .filter(|(size, _)| *size <= 4 << 30)
         .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let mut found: Vec<PathBuf> = found.into_iter().map(|(_, path)| path).collect();
     // `models` and `Models` are one folder on Windows and macOS.
-    found.dedup_by_key(|path| path.to_string_lossy().to_lowercase());
+    found.dedup_by_key(|(_, path)| path.to_string_lossy().to_lowercase());
     found
 }
 
@@ -221,7 +245,14 @@ fn find_program_in(home: &Path) -> Option<PathBuf> {
     let program = format!("llama-server{}", std::env::consts::EXE_SUFFIX);
     let mut found = Vec::new();
     for folder in PROGRAM_FOLDERS {
-        files(&home.join(folder), 2, &|name| name == program, &mut found);
+        let mut left = SEARCH_LIMIT;
+        files(
+            &home.join(folder),
+            2,
+            &mut left,
+            &|name| name == program,
+            &mut found,
+        );
     }
     found.into_iter().find(|path| crate::tts::executable(path))
 }
@@ -392,32 +423,42 @@ fn translate_parts(
 ) -> Result<String, String> {
     let mut out = Vec::new();
     let mut jobs = Vec::new();
-    // Where each paragraph starts in `out`, and how many of its pieces are missing.
-    let mut paragraphs = vec![(0, 0)];
     for part in parts(text) {
         match part {
-            Part::Blank => {
-                out.push("\n".to_owned());
-                if paragraphs.last().is_some_and(|open| open.0 + 1 < out.len()) {
-                    paragraphs.push((out.len(), 0));
-                } else if let Some(open) = paragraphs.last_mut() {
-                    open.0 = out.len();
-                }
-                continue;
-            }
+            Part::Blank => {}
             Part::Prose(prose) if prose.chars().any(char::is_alphabetic) => {
                 for (index, piece) in pieces(&prose).into_iter().enumerate() {
                     if index > 0 {
                         out.push(" ".to_owned());
                     }
-                    jobs.push((out.len(), paragraphs.len() - 1, piece));
-                    paragraphs.last_mut().unwrap().1 += 1;
+                    jobs.push((out.len(), 0, piece));
                     out.push(String::new());
                 }
             }
             Part::Code(line) | Part::Prose(line) => out.push(line),
         }
         out.push("\n".to_owned());
+    }
+
+    // Paragraphs are numbered as the window numbers them: by the pairs of line ends between them.
+    // Each knows where it starts in `out` and how many of its pieces are missing.
+    let mut paragraphs = vec![(0, 0)];
+    let mut waiting = jobs.iter_mut().peekable();
+    let mut ends = 0;
+    for (index, text) in out.iter().enumerate() {
+        if text == "\n" {
+            ends += 1;
+            if ends == 2 {
+                paragraphs.push((index + 1, 0));
+                ends = 0;
+            }
+            continue;
+        }
+        ends = 0;
+        if let Some(job) = waiting.next_if(|job| job.0 == index) {
+            job.1 = paragraphs.len() - 1;
+            paragraphs[job.1].1 += 1;
+        }
     }
 
     // Take work in order, but only lock the queue to claim a piece or save its answer.
@@ -590,6 +631,13 @@ fn spawn(program: &Path, model: &Path, graphics: bool) -> Result<Running, String
         .arg(model)
         .args(["--host", "127.0.0.1", "--port", &port.to_string()])
         .args(["-dev", &plan.device, "--prio", "-1", "--jinja"])
+        // The plan has already counted the memory. Left alone, the server keeps a gigabyte
+        // of the card free and moves a part of the model back to the processor.
+        .args(if plan.device == "none" {
+            &[][..]
+        } else {
+            &["-ngl", "99"][..]
+        })
         .args(["-t", &(cpus() / 2).max(1).to_string()])
         .args([
             "-c",
@@ -787,7 +835,7 @@ mod tests {
         );
         write("models/chat-7B.gguf", 3);
         write("Downloads/Hy-MT3-1.8B-Q8_0.gguf.part", 3);
-        assert_eq!(find_models_in(home.path()), [exact, small]);
+        assert_eq!(find_models_in(home.path()), [(2, exact), (1, small)]);
 
         write("Downloads/llama-server", 1);
         assert_eq!(find_program_in(home.path()), None);
@@ -799,25 +847,26 @@ mod tests {
     #[test]
     fn paragraphs_are_shown_when_ready_and_the_open_one_is_first() {
         let shown = crate::live::Live::default();
-        let live = shown.begin("book", 1, &Default::default());
-        shown.set_reading(1, 2);
+        let live = shown.begin(crate::live::Job::Page, "book", 1, &Default::default());
+        shown.set_reading(1, 3);
         let asked = Mutex::new(Vec::new());
-        let text = "First.\n\n\n$ ls -la /tmp\n\nThird.\n\nFourth.";
+        let text = "First.\n\n\n\n$ ls -la /tmp\n\nThird.\n\nFourth.";
         let glossary = Glossary::default();
         let output = translate_parts(text, &glossary, 1, &|| false, Some(&live), |request| {
             let mut asked = asked.lock().unwrap();
-            assert_eq!(live.count(), asked.len());
+            assert_eq!(live.paragraphs().len(), asked.len());
             asked.push(request.rsplit("\n\n").next().unwrap().to_owned());
             Ok(["سوم", "چهارم", "اول"][asked.len() - 1].into())
         })
         .unwrap();
         assert_eq!(asked.into_inner().unwrap(), ["Third.", "Fourth.", "First."]);
-        let expected = [(0, "اول"), (2, "سوم"), (3, "چهارم")];
+        let expected = [(0, "اول"), (3, "سوم"), (4, "چهارم")];
         assert_eq!(
             live.paragraphs(),
             expected.map(|(i, t)| (i, t.to_owned())).into()
         );
-        assert!(output.ends_with("سوم\n\nچهارم"));
+        let saved: Vec<_> = output.split("\n\n").collect();
+        assert_eq!((saved[0], saved[3], saved[4]), ("اول", "سوم", "چهارم"));
     }
 
     #[test]

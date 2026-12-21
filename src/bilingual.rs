@@ -4,6 +4,15 @@ use super::{persian_bidi, SmartPdfReaderApp, ThemePalette};
 
 const DIVIDER: f32 = 8.0;
 
+/// The paragraph at the top of the Persian side, to keep it there when others change.
+#[derive(Clone, Copy)]
+pub(super) struct PersianAnchor {
+    page: usize,
+    revision: u64,
+    paragraph: usize,
+    top: f32,
+}
+
 fn split_rects(area: Rect, fraction: f32) -> (Rect, Rect, Rect) {
     let width = (area.width() - DIVIDER).max(0.0);
     let left_edge = area.left() + width * fraction.clamp(0.25, 0.75);
@@ -483,11 +492,15 @@ impl SmartPdfReaderApp {
             .as_ref()
             .and_then(|key| self.state.books.get(key))
             .and_then(|book| book.translations.get(&page));
-        let ready = key
-            .as_ref()
-            .and_then(|key| self.live.page(key, page))
-            .map(|live| live.paragraphs())
-            .unwrap_or_default();
+        let live = key.as_ref().and_then(|key| self.live.page(key, page));
+        let revision = live.as_ref().map_or(0, |live| live.revision());
+        let ready = live.map(|live| live.paragraphs()).unwrap_or_default();
+        // A new paragraph above the open one must not move the text under the reader's eyes.
+        let anchor = tab
+            .persian_anchor
+            .filter(|old| old.page == page && old.revision != revision);
+        let mut next_anchor = None;
+        let mut shift = 0.0;
         if let Some(text) = cached.or_else(|| {
             pdf.as_ref()
                 .and(tab.pdf_figures.as_ref())
@@ -495,7 +508,7 @@ impl SmartPdfReaderApp {
         }) {
             let size = self.state.persian_font_size.clamp(14.0, 26.0);
             let spacing = self.state.persian_line_spacing.clamp(1.2, 2.1);
-            egui::ScrollArea::vertical()
+            let mut output = egui::ScrollArea::vertical()
                 .id_salt(("bilingual-page", document_id, page))
                 .show(ui, |ui| {
                     let width = ui.available_width();
@@ -504,7 +517,7 @@ impl SmartPdfReaderApp {
                     let max_chars = (width / (size * 0.63)).floor() as usize;
                     let parts: Vec<_> = text.split("\n\n").collect();
                     let aligned = parts.len() == tab.page_text.split("\n\n").count();
-                    let mut reading = None;
+                    let mut tops = Vec::new();
                     for i in 0..=parts.len() {
                         if let (Some((id, aspect)), Some(figures)) = (&pdf, &tab.pdf_figures) {
                             for (index, uv) in &figures.strips {
@@ -525,9 +538,7 @@ impl SmartPdfReaderApp {
                         if i > 0 {
                             ui.add_space(size * 0.55);
                         }
-                        if reading.is_none() && ui.cursor().top() >= ui.clip_rect().top() {
-                            reading = Some(i.saturating_sub(1));
-                        }
+                        tops.push(ui.cursor().top() - ui.clip_rect().top());
                         // With other paragraph counts a new paragraph has no certain place.
                         let new = ready.get(&i).filter(|_| aligned);
                         let part = new.map_or(*part, String::as_str);
@@ -558,9 +569,26 @@ impl SmartPdfReaderApp {
                             });
                         }
                     }
-                    let last = parts.len().saturating_sub(1);
-                    self.live.set_reading(page, reading.unwrap_or(last));
+                    if let Some(old) = anchor {
+                        shift = tops.get(old.paragraph).map_or(0.0, |top| top - old.top);
+                    }
+                    let paragraph = tops
+                        .partition_point(|top| top - shift <= 0.0)
+                        .saturating_sub(1);
+                    self.live.set_reading(page, paragraph);
+                    next_anchor = Some(PersianAnchor {
+                        page,
+                        revision,
+                        paragraph,
+                        top: tops.get(paragraph).map_or(0.0, |top| top - shift),
+                    });
                 });
+            if shift != 0.0 {
+                output.state.offset.y = (output.state.offset.y + shift).max(0.0);
+                output.state.store(ctx, output.id);
+                ctx.request_discard("the page moved under the reader");
+            }
+            self.tabs[self.active_tab].persian_anchor = next_anchor;
         } else {
             let pending =
                 self.tabs[self.active_tab].translating || self.translation_queue.is_some();
