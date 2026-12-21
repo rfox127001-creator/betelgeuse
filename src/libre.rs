@@ -304,21 +304,7 @@ pub(crate) fn protect(text: &str, glossary: &Glossary) -> (String, Vec<String>) 
         kept.push(value);
         format!("ZQ{}", kept.len() - 1)
     };
-    let mut out = String::with_capacity(text.len());
-    let mut previous = 0;
-    for (start, code) in code_words(text) {
-        out.push_str(&text[previous..start]);
-        out.push_str(&mark(code.to_owned()));
-        previous = start + code.len();
-        if let Some(owner) = ["’s", "'s"]
-            .iter()
-            .find(|suffix| text[previous..].starts_with(**suffix))
-        {
-            previous += owner.len();
-        }
-    }
-    out.push_str(&text[previous..]);
-    let (out, _) = glossary.replace(&out, &mut mark);
+    let (out, _) = glossary.replace_in(text, true, &mut mark);
     (out, kept)
 }
 

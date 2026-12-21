@@ -62,7 +62,7 @@ pub(super) struct BookTab {
     pub(super) layout: PageLayout,
     pub(super) pending_search_jump: Option<usize>,
     pub(super) bilingual_split: bool,
-    pub(super) pdf_figures: Option<bilingual::PdfFigures>,
+    pub(super) pdf_figures: Option<pdf_figures::PdfFigures>,
     pub(super) persian_anchor: Option<bilingual::PersianAnchor>,
     pub(super) bilingual_fraction: f32,
     pub(super) dictionary_meaning: String,

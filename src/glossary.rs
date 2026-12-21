@@ -28,7 +28,11 @@ exit code = کد خروج
 endpoint = نقطهٔ پایانی (endpoint)
 ";
 
-pub const DEFAULT: &str = "\
+// Keep the exact shipped text available for saved settings.
+macro_rules! glossary {
+    ($shell:literal, $buffer:literal) => {
+        concat!(
+            "\
 container = کانتینر
 pod = پاد
 cluster = خوشه
@@ -91,7 +95,9 @@ file descriptor = توصیفگر فایل
 file permission = مجوز فایل
 executable file = فایل اجرایی
 configuration file = فایل پیکربندی
-shell = شل
+",
+            $shell,
+            "\
 shell script = اسکریپت شل
 command line = خط فرمان
 command-line option = گزینهٔ خط فرمان
@@ -147,6 +153,9 @@ smart pointer = اشاره‌گر هوشمند
 memory safety = ایمنی حافظه
 memory allocation = تخصیص حافظه
 stack overflow = سرریز پشته
+",
+            $buffer,
+            "\
 garbage collector = زباله‌روب
 type inference = استنتاج نوع
 data type = نوع داده
@@ -202,7 +211,13 @@ intersection = اشتراک
 union = اجتماع
 empty set = مجموعهٔ تهی
 cardinality = تعداد اعضا
-";
+"
+        )
+    };
+}
+
+pub const DEFAULT_060: &str = glossary!("shell = شل\n", "");
+pub const DEFAULT: &str = glossary!("", "buffer overflow = سرریز بافر\n");
 
 fn header(line: &str) -> Option<&str> {
     Some(line.trim().strip_prefix('[')?.strip_suffix(']')?.trim())
@@ -291,42 +306,95 @@ impl Glossary {
     }
 
     /// Replaces every whole-word term and returns the lines that were used.
-    pub fn replace(
+    pub fn replace(&self, text: &str, mark: impl FnMut(String) -> String) -> (String, Vec<String>) {
+        self.replace_in(text, false, mark)
+    }
+
+    pub(crate) fn replace_in(
         &self,
         text: &str,
+        mark_code: bool,
         mut mark: impl FnMut(String) -> String,
     ) -> (String, Vec<String>) {
-        let lower = text.to_ascii_lowercase();
+        let spans = crate::libre::code_words(text);
+        let mut code = spans.as_slice();
         let mut used = Vec::new();
         let mut out = String::with_capacity(text.len());
+        let mut offset = 0;
         let mut at = 0;
-        let mut word_start = true;
-        while at < text.len() {
-            let found = word_start
-                .then(|| self.term_at(&lower, at))
-                .flatten()
-                .filter(|(term, meaning, ..)| {
-                    term.contains(' ') || meaning.is_ascii() || !is_name(text, at)
-                });
-            if let Some((term, meaning, plural, end)) = found {
-                let value = if plural {
-                    plural_of(meaning)
-                } else {
-                    meaning.to_owned()
-                };
-                out.push_str(&mark(value));
-                let line = format!("{term} = {meaning}");
-                if !used.contains(&line) {
-                    used.push(line);
+        for part in text.split_inclusive("\n\n") {
+            let lower = part.to_ascii_lowercase();
+            let senses = crate::senses::Context::new(&lower);
+            let mut word_start = true;
+            while at < part.len() {
+                while code.first().is_some_and(|&(start, _)| start < offset + at) {
+                    code = &code[1..];
                 }
-                at = end;
-                word_start = false;
-                continue;
+                let found = word_start
+                    .then(|| self.term_at(&lower, &part[..at], &senses))
+                    .flatten()
+                    .filter(|&(term, meaning, _, end)| {
+                        // Keep explicit acronym phrases (TCP port) and spelling
+                        // corrections (RUST to Rust), never inferred senses.
+                        let leading_acronym = code.first().is_some_and(|&(start, word)| {
+                            start == offset + at
+                                && (term.contains(' ') || meaning.eq_ignore_ascii_case(word))
+                                && word.bytes().all(|b| b.is_ascii_uppercase())
+                        });
+                        let candidate = &part[at..end];
+                        code.get(usize::from(leading_acronym))
+                            .is_none_or(|&(start, _)| offset + end <= start)
+                            && !part[end..].starts_with('(')
+                            && !candidate
+                                .match_indices('(')
+                                .any(|(i, _)| candidate[..i].ends_with(joins_word))
+                    })
+                    .filter(|(term, meaning, ..)| {
+                        term.contains(' ')
+                            || meaning.is_ascii()
+                            || !is_name(part, at)
+                            || *term == "table" && crate::senses::table_reference(&lower[at..])
+                    });
+                if let Some(&(start, value)) = code.first() {
+                    if start == offset + at && found.is_none() {
+                        at += value.len();
+                        if mark_code {
+                            out.push_str(&mark(value.to_owned()));
+                            for owner in ["’s", "'s"] {
+                                if text[offset + at..].starts_with(owner) {
+                                    at += owner.len();
+                                    break;
+                                }
+                            }
+                        } else {
+                            out.push_str(value);
+                        }
+                        word_start = false;
+                        continue;
+                    }
+                }
+                if let Some((term, meaning, plural, end)) = found {
+                    let value = if plural {
+                        plural_of(meaning)
+                    } else {
+                        meaning.to_owned()
+                    };
+                    out.push_str(&mark(value));
+                    let line = format!("{term} = {meaning}");
+                    if !used.contains(&line) {
+                        used.push(line);
+                    }
+                    at = end;
+                    word_start = false;
+                    continue;
+                }
+                let c = part[at..].chars().next().unwrap();
+                out.push(c);
+                at += c.len_utf8();
+                word_start = !joins_word(c);
             }
-            let c = text[at..].chars().next().unwrap();
-            out.push(c);
-            at += c.len_utf8();
-            word_start = !joins_word(c);
+            offset += part.len();
+            at -= part.len();
         }
         (out, used)
     }
@@ -336,33 +404,53 @@ impl Glossary {
         self.replace(text, |_| String::new()).1
     }
 
-    fn term_at<'a>(&'a self, lower: &str, at: usize) -> Option<(&'a str, &'a str, bool, usize)> {
-        self.terms.iter().find_map(|(term, meaning)| {
-            let rest = lower[at..].strip_prefix(term.as_str())?;
-            let ends = |rest: &str| {
-                let mut next = rest.chars();
-                match next.next() {
-                    Some('.') => !next.next().is_some_and(|c| c.is_ascii_alphanumeric()),
-                    Some(c) => !joins_word(c),
-                    None => true,
-                }
-            };
-            let end = at + term.len();
-            for owner in ["'s", "’s"] {
-                if rest.strip_prefix(owner).is_some_and(ends) {
-                    return Some((term.as_str(), meaning.as_str(), false, end + owner.len()));
-                }
+    fn term_at<'a>(
+        &'a self,
+        lower: &str,
+        before: &str,
+        senses: &crate::senses::Context<'_>,
+    ) -> Option<(&'a str, &'a str, bool, usize)> {
+        let at = before.len();
+        let rest = &lower[at..];
+        let ends = |rest: &str| {
+            let mut next = rest.chars();
+            match next.next() {
+                Some('.') => !next.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+                Some(c) => !joins_word(c),
+                None => true,
             }
-            if ends(rest) {
-                return Some((term.as_str(), meaning.as_str(), false, end));
+        };
+        let end_of = |term: &str| {
+            let tail = rest.strip_prefix(term)?;
+            let owner = ["'s", "’s"]
+                .into_iter()
+                .find(|suffix| tail.strip_prefix(suffix).is_some_and(ends));
+            if let Some(owner) = owner {
+                return Some((false, at + term.len() + owner.len()));
             }
-            rest.strip_prefix('s').is_some_and(ends).then_some((
-                term.as_str(),
-                meaning.as_str(),
-                true,
-                end + 1,
-            ))
-        })
+            if ends(tail) {
+                return Some((false, at + term.len()));
+            }
+            tail.strip_prefix('s')
+                .is_some_and(ends)
+                .then_some((true, at + term.len() + 1))
+        };
+        let word = rest.split(|c: char| !c.is_ascii_alphabetic()).next()?;
+        let base = crate::senses::singular(word);
+        for (term, meaning) in &self.terms {
+            if let Some((plural, end)) = end_of(term) {
+                return Some((term, meaning, plural, end));
+            }
+            if base == term && ends(&rest[word.len()..]) {
+                return Some((term, meaning, true, at + word.len()));
+            }
+        }
+        if word.is_empty() {
+            return None;
+        }
+        let (_, end) = end_of(word)?;
+        let (term, meaning) = senses.lookup(before, word, rest)?;
+        Some((term, meaning, word != term, end))
     }
 }
 
@@ -386,6 +474,206 @@ fn plural_of(meaning: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glossary_markers_preserve_calls_and_identifiers() {
+        for (entries, source, protected) in [
+            (DEFAULT, "Use the function call(x, y).", "call(x, y)"),
+            ("use my_id = custom", "Use my_id here.", "my_id"),
+            ("call(x) = custom", "Use call(x).", "call(x)"),
+            (DEFAULT, "Check the LOG for errors.", "LOG"),
+        ] {
+            let (marked, kept) = crate::libre::protect(source, &Glossary::parse(entries));
+            assert_eq!(kept, [protected]);
+            assert_eq!(crate::libre::restore(&marked, &kept).unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn glossary_prompts_skip_code_and_unclosed_calls() {
+        let glossary = Glossary::parse(DEFAULT);
+        for source in [
+            "Use the function call(x, y).",
+            "Use the function call(",
+            "Use print(memory leak).",
+            "The rows use table(",
+        ] {
+            assert!(glossary.lines_for(source).is_empty(), "{source}");
+            assert_eq!(glossary.replace(source, |s| s).0, source);
+        }
+        assert_eq!(glossary.lines_for("Use a function call.").len(), 1);
+        let custom = Glossary::parse("function call(x = custom");
+        assert!(custom.lines_for("Use the function call(x").is_empty());
+    }
+
+    #[test]
+    fn adverbs_do_not_turn_verbs_into_nouns() {
+        for adverb in [
+            "often",
+            "always",
+            "never",
+            "usually",
+            "also",
+            "sometimes",
+            "then",
+            "automatically",
+            "quietly",
+        ] {
+            let source = format!("Clients {adverb} log errors.");
+            assert!(
+                Glossary::default().lines_for(&source).is_empty(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn furniture_vetoes_outweigh_rows_and_columns() {
+        for source in [
+            "Rows of seats face the stage. Put the drinks on the table.",
+            "Rows of seats surround the table.",
+            "Columns flank the table with drinks.",
+            "Rows face the table where we eat.",
+            "Rows of food cover the table.",
+            "Sit at the table between two rows.",
+        ] {
+            assert!(
+                !Glossary::default()
+                    .lines_for(source)
+                    .iter()
+                    .any(|s| s.starts_with("table ")),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn glossary_phrases_can_include_protected_code() {
+        let glossary = Glossary::parse("TCP port = درگاه سفارشی");
+        let (marked, kept) = crate::libre::protect("Open a TCP port.", &glossary);
+        assert_eq!(
+            crate::libre::restore(&marked, &kept).unwrap(),
+            "Open a درگاه سفارشی."
+        );
+    }
+
+    #[test]
+    fn glossary_context_survives_multiline_code() {
+        let text = "call(\n\nrows)\n\nMove the table.\n\nKeep me.";
+        let (marked, kept) = crate::libre::protect(text, &Glossary::default());
+        assert_eq!(kept, ["call(\n\nrows)"]);
+        assert_eq!(crate::libre::restore(&marked, &kept).unwrap(), text);
+    }
+
+    #[test]
+    fn glossary_abstains_for_subjects_and_modifiers() {
+        for (phrase, term) in [
+            ("Applications record every database change.", "record"),
+            ("Workers record database changes.", "record"),
+            ("These pods log errors.", "log"),
+            ("Several servers host network services.", "host"),
+            ("Clients log server events.", "log"),
+            ("The key advantage of a hash map is speed.", "key"),
+            ("The key benefit of SQL is portability.", "key"),
+        ] {
+            assert!(
+                !Glossary::default()
+                    .lines_for(phrase)
+                    .iter()
+                    .any(|s| s.starts_with(term)),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn technical_senses_are_local_and_checked_like_fixed_terms() {
+        let glossary = Glossary::default();
+        let source = "Tables store rows.\n\nMove the table.\n\nSee Table 3.";
+        let (text, used) = glossary.replace(source, |s| s);
+        assert_eq!(text, "جدول‌ها store rows.\n\nMove the table.\n\nSee جدول 3.");
+        assert_eq!(used, ["table = جدول"]);
+        assert_eq!(
+            crate::inspect::problems("The table has rows.", "میز ردیف دارد.", &used).missing_terms,
+            1
+        );
+        for phrase in ["the following table", "table of contents"] {
+            assert_eq!(glossary.lines_for(phrase), used);
+        }
+        assert_eq!(
+            glossary.lines_for("columns in the table"),
+            ["column = ستون", "table = جدول"]
+        );
+        for phrase in [
+            "following\n\ntable",
+            "A table of arrows",
+            "A table near rows of chairs",
+            "The rows.\n\nA table",
+            "Use table.name for rows",
+            "A shell on the beach",
+            "Use a key idea in SQL",
+            "Use the server to log in",
+            "Address the problem with the network",
+            "In the process of starting Linux",
+            "The server will host a party",
+            "At this point the stack is empty.",
+        ] {
+            assert!(
+                !Glossary::parse(DEFAULT).lines_for(phrase).iter().any(|s| [
+                    "table ", "shell ", "key ", "log ", "address ", "process ", "host ", "point "
+                ]
+                .iter()
+                .any(|k| s.starts_with(k))),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn technical_senses_respect_overrides_and_protected_clues() {
+        let glossary = Glossary::parse("partition table = custom\ntable = choice");
+        assert_eq!(
+            glossary.replace("partition table and table rows", |s| s).0,
+            "custom and choice rows"
+        );
+        assert_eq!(
+            Glossary::parse(DEFAULT).lines_for("partition table rows"),
+            ["partition table = جدول پارتیشن‌ها"]
+        );
+        let (marked, kept) = crate::libre::protect("Open a TCP port.", &Glossary::default());
+        assert_eq!(
+            crate::libre::restore(&marked, &kept).unwrap(),
+            "Open a TCP پورت."
+        );
+        for (text, term) in [
+            ("primary keys", "key = کلید"),
+            ("git branches", "branch = شاخه"),
+            ("Linux processes", "process = فرایند"),
+            ("container image", "image = ایمیج"),
+            ("memory buffers", "buffer = بافر"),
+            ("bash shell", "shell = شل"),
+        ] {
+            assert_eq!(Glossary::default().lines_for(text), [term]);
+        }
+    }
+
+    #[test]
+    fn inferred_terms_keep_the_glossary_word_boundaries() {
+        let glossary = Glossary::default();
+        assert_eq!(
+            glossary.replace("The table’s rows", |s| s).0,
+            "The جدول rows"
+        );
+        assert_eq!(
+            glossary.lines_for("Queries use this table."),
+            ["table = جدول"]
+        );
+        assert_eq!(
+            Glossary::parse("branch = custom").lines_for("Git branches"),
+            ["branch = custom"]
+        );
+        assert!(glossary.lines_for("The queries use table_id").is_empty());
+    }
 
     #[test]
     fn mathematical_terms_stay_in_topic() {

@@ -1,6 +1,9 @@
 use eframe::egui::{self, Pos2, Rect, RichText, Sense, UiBuilder};
 
-use super::{persian_bidi, SmartPdfReaderApp, ThemePalette};
+use super::{
+    pdf_figures::{paragraph, PdfFigures},
+    persian_bidi, SmartPdfReaderApp, ThemePalette,
+};
 
 const DIVIDER: f32 = 8.0;
 
@@ -9,8 +12,15 @@ const DIVIDER: f32 = 8.0;
 pub(super) struct PersianAnchor {
     page: usize,
     revision: u64,
+    texture: Option<egui::TextureId>,
     paragraph: usize,
     top: f32,
+}
+
+fn anchor_shift(tops: &[(usize, f32)], old: PersianAnchor) -> f32 {
+    tops.iter()
+        .find(|(i, _)| *i >= old.paragraph)
+        .map_or(0., |(_, top)| top - old.top)
 }
 
 fn split_rects(area: Rect, fraction: f32) -> (Rect, Rect, Rect) {
@@ -25,254 +35,6 @@ fn split_rects(area: Rect, fraction: f32) -> (Rect, Rect, Rect) {
             Pos2::new(right_edge, area.bottom()),
         ),
     )
-}
-
-pub(super) struct PdfFigures {
-    texture: egui::TextureId,
-    reflowed: String,
-    pub(super) strips: Vec<(usize, Rect)>,
-}
-
-// Use Poppler's crop-box word positions and the same raster as the canvas.
-// Keep the whole column, including vector strokes outside embedded bitmaps.
-// The index is the paragraph following the strip.
-fn pdf_strips(
-    raw: &crate::RawRenderedPage,
-    words: &[crate::WordBox],
-    source: &str,
-    math: bool,
-) -> Vec<(usize, Rect)> {
-    let full = vec![(0, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)))];
-    if words.is_empty() {
-        return full;
-    }
-    if source.trim().is_empty() {
-        return vec![];
-    }
-    let crop = raw.crop;
-    let y = |v: f32| ((v - crop.y0) / (crop.y1 - crop.y0)).clamp(0., 1.);
-    let x = |v: f32| ((v - crop.x0) / (crop.x1 - crop.x0)).clamp(0., 1.);
-    let rows = crate::pdf_engine::word_rows(words);
-    let mut layout = crate::pdf_engine::columns(&rows);
-    let multiple = !layout.is_empty();
-    if !multiple {
-        layout.push(crate::pdf_engine::Column {
-            bounds: [0., 0., 1., 1.],
-            rows,
-        });
-    }
-    let caption_height = layout
-        .iter()
-        .flat_map(|c| &c.rows)
-        .find(|r| r.len() > 1 && r[0].text == "Figure" && r[1].text.ends_with(':'))
-        .map(|r| r[0].y1 - r[0].y0);
-    let paragraphs: Vec<_> = source.split("\n\n").collect();
-    let mut strips = vec![];
-    let mut cursor = 0;
-    for region in layout {
-        let [left, top, right, bottom] = region.bounds;
-        let (left, right) = (x(left), x(right));
-        if right <= left {
-            continue;
-        }
-        let mut start = y(top);
-        let mut anchor = cursor;
-        for line in region.rows.iter().map(Some).chain([None]) {
-            let mut caption = false;
-            let mut index = None;
-            let mut end = y(bottom);
-            let mut next = end;
-            if let Some(line) = line {
-                let first = line[0];
-                caption = line.len() > 1
-                    && matches!(first.text.as_str(), "Figure" | "Fig.")
-                    && line[1].text.starts_with(|c: char| c.is_ascii_digit())
-                    && (line.len() == 2
-                        || line[1].text.ends_with([':', '.'])
-                        || !line[1].text.contains('-'));
-                let letters = line
-                    .iter()
-                    .filter(|w| w.text.chars().filter(|c| c.is_alphabetic()).count() >= 3)
-                    .count();
-                // Labels in drawings can have many short words on one baseline.
-                if !caption
-                    && (caption_height.is_some_and(|h| first.y1 - first.y0 < h * 0.985)
-                        || letters < if multiple { 4 } else { 5 }
-                        || line.len() < if multiple { 5 } else { 7 }
-                        || line.windows(2).any(|p| p[1].x0 - p[0].x1 > 0.065))
-                {
-                    continue;
-                }
-                end = y(first.y0);
-                next = y(line.iter().map(|w| w.y1).fold(0., f32::max));
-                let prefix = line
-                    .iter()
-                    .take(if caption { 2 } else { 3 })
-                    .map(|w| w.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                index = paragraphs
-                    .iter()
-                    .enumerate()
-                    .skip(cursor)
-                    .find(|(_, p)| p.lines().any(|l| l.trim_start().starts_with(&prefix)))
-                    .map(|(i, _)| i);
-                if let Some(i) = index {
-                    cursor = i;
-                }
-            }
-            // On a captioned diagram even the strokes can be entirely inside
-            // word boxes. Only require unexplained ink for unlabelled pictures.
-            let height = end - start;
-            if height > 0.045 {
-                let a = (left * raw.width as f32) as usize;
-                let b = (right * raw.width as f32) as usize;
-                let has_ink = |r: usize| {
-                    raw.rgba[(r * raw.width + a) * 4..(r * raw.width + b) * 4]
-                        .chunks_exact(4)
-                        .any(|p| p[..3].iter().any(|c| *c < 210))
-                };
-                let h = raw.height as f32;
-                let range = (start * h).ceil() as usize..(end * h) as usize;
-                let ink = range
-                    .clone()
-                    .filter(|&r| {
-                        let v = r as f32 / h;
-                        ((caption && height > 0.06)
-                            || !words.iter().any(|w| {
-                                w.x0 < region.bounds[2]
-                                    && w.x1 > region.bounds[0]
-                                    && v >= y(w.y0) - 0.002
-                                    && v <= y(w.y1) + 0.002
-                            }))
-                            && has_ink(r)
-                    })
-                    .take(5)
-                    .count();
-                if ink >= 5 {
-                    // Place the image before extracted labels, which can
-                    // occupy several paragraphs.
-                    let at = if !multiple && caption {
-                        anchor.min(index.unwrap_or(paragraphs.len()))
-                    } else {
-                        index.unwrap_or(anchor)
-                    };
-                    strips.push((
-                        at,
-                        Rect::from_min_max(Pos2::new(left, start), Pos2::new(right, end)),
-                    ));
-                }
-            }
-            if let Some(i) = index {
-                anchor = i + 1;
-            }
-
-            start = next;
-        }
-    }
-    if math {
-        for (index, bounds) in pdf_equations(words, &paragraphs) {
-            let uv = Rect::from_min_max(
-                Pos2::new(x(bounds[0]), y(bounds[1])),
-                Pos2::new(x(bounds[2]), y(bounds[3])),
-            );
-            if uv.is_positive() && !strips.iter().any(|(_, strip)| strip.contains_rect(uv)) {
-                strips.push((index, uv));
-            }
-        }
-        strips.sort_by_key(|(index, _)| *index);
-    }
-    strips
-}
-
-// Find isolated bands of mathematical text bracketed by prose. Use the
-// equation's own vertical bounds, not the surrounding strip of whitespace.
-fn pdf_equations(words: &[crate::WordBox], paragraphs: &[&str]) -> Vec<(usize, [f32; 4])> {
-    let rows = crate::pdf_engine::word_rows(words);
-    let prose = |row: &[&crate::WordBox]| {
-        row.iter()
-            .filter(|w| w.text.chars().filter(|c| c.is_alphabetic()).count() >= 3)
-            .count()
-            >= 4
-    };
-    let bounds = |row: &[&crate::WordBox]| {
-        row.iter().fold([1.0_f32, 1.0, 0.0, 0.0], |b, w| {
-            [
-                b[0].min(w.x0),
-                b[1].min(w.y0),
-                b[2].max(w.x1),
-                b[3].max(w.y1),
-            ]
-        })
-    };
-    let left = rows
-        .iter()
-        .filter(|row| prose(row))
-        .map(|r| r[0].x0)
-        .min_by(f32::total_cmp)
-        .unwrap_or(0.0);
-    let mut cursor = 0;
-    let mut displays: Vec<(usize, [f32; 4])> = Vec::new();
-    let mut index = 0;
-    while index < rows.len() {
-        if prose(&rows[index]) {
-            let mut prefix = rows[index].iter().map(|w| w.text.as_str());
-            let prefix = format!("{} {}", prefix.next().unwrap(), prefix.next().unwrap());
-            if let Some((at, _)) = paragraphs
-                .iter()
-                .enumerate()
-                .skip(cursor)
-                .find(|(_, p)| p.lines().any(|line| line.trim_start().starts_with(&prefix)))
-            {
-                cursor = at;
-            }
-            index += 1;
-            continue;
-        }
-        let first = index;
-        let mut b = bounds(&rows[index]);
-        index += 1;
-        while index < rows.len() && !prose(&rows[index]) {
-            let next = bounds(&rows[index]);
-            if next[1] - b[3] > 0.004 {
-                break;
-            }
-            b = [
-                b[0].min(next[0]),
-                b[1],
-                b[2].max(next[2]),
-                b[3].max(next[3]),
-            ];
-            index += 1;
-        }
-        let prev = first.checked_sub(1).map_or(0.0, |i| bounds(&rows[i])[3]);
-        let next = rows.get(index).map_or(1.0, |r| bounds(r)[1]);
-        let symbols = rows[first..index].iter().flatten().any(|w| {
-            w.text.contains([
-                '=', '∈', '⊂', '⊆', '∪', '∩', '≤', '≥', '∑', '∫', '√', '∀', '∃', '×', '⇒',
-            ]) || w.text.matches(',').count() >= 3
-        });
-        if symbols && b[0] > left + 0.03 && b[1] - prev > 0.003 && next - b[3] > 0.003 {
-            let at = (cursor + 1).min(paragraphs.len());
-            let y0 = b[1] - 0.002;
-            let y1 = b[3] + 0.002;
-            // Consecutive displayed lines under one paragraph share one image.
-            if let Some((_, last)) = displays
-                .last_mut()
-                .filter(|(i, last)| *i == at && y0 - last[3] < 0.012)
-            {
-                last[0] = last[0].min((b[0] - 0.025).max(0.0));
-                last[2] = last[2].max((b[2] + 0.025).min(1.0));
-                last[3] = y1;
-            } else {
-                displays.push((
-                    at,
-                    [(b[0] - 0.025).max(0.0), y0, (b[2] + 0.025).min(1.0), y1],
-                ));
-            }
-        }
-    }
-    displays
 }
 
 impl SmartPdfReaderApp {
@@ -473,12 +235,8 @@ impl SmartPdfReaderApp {
                                 .unwrap_or_default(),
                         )
                         .is_some();
-                        let strips = pdf_strips(raw, words, &tab.page_text, math);
-                        tab.pdf_figures = Some(PdfFigures {
-                            texture: id,
-                            reflowed: crate::libre::reflow(&tab.page_text),
-                            strips,
-                        });
+                        tab.pdf_figures =
+                            Some(PdfFigures::new(id, raw, words, &tab.page_text, math));
                     }
                     Some((id, raw.height as f32 / raw.width as f32))
                 })
@@ -497,16 +255,14 @@ impl SmartPdfReaderApp {
         let total = live.as_ref().map_or(0, |live| live.total());
         let ready = live.map(|live| live.paragraphs()).unwrap_or_default();
         // A new paragraph above the open one must not move the text under the reader's eyes.
+        let texture = pdf.map(|(id, _)| id);
         let anchor = tab
             .persian_anchor
-            .filter(|old| old.page == page && old.revision != revision);
+            .filter(|old| old.page == page && (old.revision != revision || old.texture != texture));
         let mut next_anchor = None;
         let mut shift = 0.0;
-        if let Some(text) = cached.or_else(|| {
-            pdf.as_ref()
-                .and(tab.pdf_figures.as_ref())
-                .map(|f| &f.reflowed)
-        }) {
+        let figures = pdf.and(tab.pdf_figures.as_ref());
+        if let Some(text) = cached.or_else(|| figures.map(|f| &f.reflowed)) {
             let size = self.state.persian_font_size.clamp(14.0, 26.0);
             let spacing = self.state.persian_line_spacing.clamp(1.2, 2.1);
             let mut output = egui::ScrollArea::vertical()
@@ -521,69 +277,95 @@ impl SmartPdfReaderApp {
                     // Places in the text itself, so the reader's own scrolling does not count.
                     let origin = ui.min_rect().top();
                     let mut tops = Vec::new();
+                    let draw_picture = |ui: &mut egui::Ui, uv: Rect| {
+                        let Some((id, aspect)) = pdf else { return };
+                        let image_width = width * (uv.width() * 1.5).min(1.0);
+                        let (area, _) = ui.allocate_exact_size(
+                            egui::vec2(
+                                image_width,
+                                image_width * aspect * uv.height() / uv.width(),
+                            ),
+                            Sense::hover(),
+                        );
+                        ui.painter().image(id, area, uv, egui::Color32::WHITE);
+                    };
                     for i in 0..=parts.len() {
-                        if let (Some((id, aspect)), Some(figures)) = (&pdf, &tab.pdf_figures) {
+                        if let Some(figures) = figures {
                             for (index, uv) in &figures.strips {
                                 if i == if aligned { *index } else { 0 } {
-                                    let image_width = width * (uv.width() * 1.5).min(1.0);
-                                    let (area, _) = ui.allocate_exact_size(
-                                        egui::vec2(
-                                            image_width,
-                                            image_width * aspect * uv.height() / uv.width(),
-                                        ),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().image(*id, area, *uv, egui::Color32::WHITE);
+                                    draw_picture(ui, *uv);
+                                }
+                            }
+                            if !aligned && i == 0 {
+                                for &uv in &figures.fallback {
+                                    draw_picture(ui, uv);
                                 }
                             }
                         }
                         let Some(part) = parts.get(i) else { break };
-                        if i > 0 {
-                            ui.add_space(size * 0.55);
-                        }
-                        tops.push(ui.cursor().top() - origin);
-                        // With other paragraph counts a new paragraph has no certain place.
                         let new = ready.get(&i).filter(|_| total == parts.len());
                         let part = new.map_or(*part, String::as_str);
-                        for (rtl, line) in persian_bidi::format_persian_for_egui(part, max_chars) {
-                            let alignment = if rtl {
-                                egui::Align::Max
-                            } else {
-                                egui::Align::Min
-                            };
-                            ui.with_layout(egui::Layout::top_down(alignment), |ui| {
-                                let color = if cached.is_some() || new.is_some() {
-                                    palette.text
+                        let (before, image, after) = paragraph(figures, aligned, i, part);
+                        if before.is_empty() && image.is_none() {
+                            continue;
+                        }
+                        if !tops.is_empty() {
+                            ui.add_space(size * 0.55);
+                        }
+                        tops.push((i, ui.cursor().top() - origin));
+                        let draw_text = |ui: &mut egui::Ui, part: &str| {
+                            if part.is_empty() {
+                                return;
+                            }
+                            for (rtl, line) in
+                                persian_bidi::format_persian_for_egui(part, max_chars)
+                            {
+                                let alignment = if rtl {
+                                    egui::Align::Max
                                 } else {
-                                    palette.muted
+                                    egui::Align::Min
                                 };
-                                ui.add(
-                                    egui::Label::new(
-                                        if persian_bidi::needs_math_font(&line) {
-                                            RichText::new(line).monospace()
-                                        } else {
-                                            RichText::new(line)
-                                        }
-                                        .size(size)
-                                        .color(color),
-                                    )
-                                    .wrap(),
-                                );
-                            });
+                                ui.with_layout(egui::Layout::top_down(alignment), |ui| {
+                                    let color = if cached.is_some() || new.is_some() {
+                                        palette.text
+                                    } else {
+                                        palette.muted
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            if persian_bidi::needs_math_font(&line) {
+                                                RichText::new(line).monospace()
+                                            } else {
+                                                RichText::new(line)
+                                            }
+                                            .size(size)
+                                            .color(color),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                            }
+                        };
+                        draw_text(ui, &before);
+                        if let Some(uv) = image {
+                            draw_picture(ui, uv);
+                            draw_text(ui, &after);
                         }
                     }
                     if let Some(old) = anchor {
-                        shift = tops.get(old.paragraph).map_or(0.0, |top| top - old.top);
+                        shift = anchor_shift(&tops, old);
                     }
-                    let paragraph = tops
-                        .partition_point(|top| *top <= ui.clip_rect().top() - origin + shift)
+                    let index = tops
+                        .partition_point(|(_, top)| *top <= ui.clip_rect().top() - origin + shift)
                         .saturating_sub(1);
+                    let (paragraph, top) = tops.get(index).copied().unwrap_or_default();
                     self.live.set_reading(page, paragraph);
                     next_anchor = Some(PersianAnchor {
                         page,
                         revision,
+                        texture,
                         paragraph,
-                        top: tops.get(paragraph).copied().unwrap_or(0.0),
+                        top,
                     });
                 });
             if shift != 0.0 {
@@ -614,165 +396,205 @@ mod tests {
     use super::*;
     use eframe::egui::Vec2;
 
-    #[test]
-    #[ignore = "set READER_BOOK and optionally READER_AUDIT_DIR or READER_FIGURE_PAGES"]
-    fn live_pdf_layout() {
-        use crate::pdf_engine::*;
-        let path = std::path::PathBuf::from(std::env::var_os("READER_BOOK").unwrap());
-        let dir = std::env::var_os("READER_AUDIT_DIR").map(std::path::PathBuf::from);
-        let requested = std::env::var("READER_FIGURE_PAGES").unwrap_or_default();
-        let meta = inspect_pdf(&path).unwrap();
-        let math = crate::glossary::for_book(
-            "[math]",
-            &meta.title,
-            path.file_name().unwrap().to_str().unwrap(),
-        )
-        .is_some();
-        let mut changed = Vec::new();
-        let mut counts = [0; 3];
-        for page in 1..=meta.page_count {
-            let old = extract_page_text(&path, page).unwrap();
-            let words = extract_page_words(&path, page);
-            let text = reading_text(old.clone(), &words);
-            if old != text {
-                changed.push(page);
-                if let Some(dir) = &dir {
-                    std::fs::write(dir.join(format!("{page}.before.txt")), &old).unwrap();
-                    std::fs::write(dir.join(format!("{page}.after.txt")), &text).unwrap();
-                }
-            }
-            let captioned = requested == "numbered"
-                && old.lines().any(|line| {
-                    line.starts_with("Figure ")
-                        && line.split_whitespace().nth(1).is_some_and(|number| {
-                            number.ends_with(':')
-                                && number.starts_with(|c: char| c.is_ascii_digit())
-                        })
-                });
-            if !captioned && !requested.split(',').any(|n| n.parse() == Ok(page)) {
-                continue;
-            }
-            let raw = render_pdf_page_raw(&path, page, 960, false, false).unwrap();
-            let strips = pdf_strips(&raw, &words, &text, math);
-            let cropped = auto_crop_margins(&raw);
-            let cropped_strips = pdf_strips(&cropped, &words, &text, math);
-            let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-            counts[if strips.is_empty() {
-                0
-            } else if strips.iter().any(|(_, r)| *r == full) {
-                2
-            } else {
-                1
-            }] += 1;
-            println!("page {page}: {strips:?}; margin crop: {cropped_strips:?}");
-            if let Some(dir) = &dir {
-                let image =
-                    image::RgbaImage::from_raw(raw.width as u32, raw.height as u32, raw.rgba)
-                        .unwrap();
-                image.save(dir.join(format!("{page}.png"))).unwrap();
-                for (i, (_, uv)) in strips.iter().enumerate() {
-                    let x = (uv.left() * image.width() as f32) as u32;
-                    let y = (uv.top() * image.height() as f32) as u32;
-                    let w = ((uv.right() * image.width() as f32) as u32).saturating_sub(x);
-                    let h = ((uv.bottom() * image.height() as f32) as u32).saturating_sub(y);
-                    if w > 0 && h > 0 {
-                        image::imageops::crop_imm(&image, x, y, w, h)
-                            .to_image()
-                            .save(dir.join(format!("{page}-{i}.png")))
-                            .unwrap();
-                    }
-                }
-            }
-        }
-        println!(
-            "{} pages; text changed on {changed:?}; none/strip/full = {counts:?}",
-            meta.page_count
-        );
+    use crate::pdf_figures::tests::{boxes, paper};
+
+    fn drawn_text(ctx: &egui::Context, app: &mut SmartPdfReaderApp) -> Vec<String> {
+        let palette = app.current_eye_profile().tone.palette();
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.draw_persian_pane(ctx, ui, palette));
+        });
+        output
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     }
 
     #[test]
-    fn pdf_preserves_ink_between_paragraphs_and_caption_in_crop_coordinates() {
-        let mut raw = crate::RawRenderedPage {
-            width: 100,
-            height: 200,
-            rgba: vec![255; 100 * 200 * 4],
-            crop: crate::CropBounds {
-                x0: 0.0,
-                x1: 1.0,
-                y0: 0.1,
-                y1: 0.9,
-            },
+    fn hidden_anchor_moves_to_the_next_drawn_paragraph() {
+        let old = PersianAnchor {
+            page: 1,
+            revision: 0,
+            texture: None,
+            paragraph: 2,
+            top: 150.,
         };
-        let mut words = Vec::new();
-        for (y, line) in [
-            (0.18, "A line of text with seven words"),
-            (0.50, "Figure 2-1"),
-            (0.54, "The last line also has seven words"),
+        assert_eq!(anchor_shift(&[(0, 0.), (4, 90.), (5, 130.)], old), -60.);
+        assert_eq!(anchor_shift(&[(0, 0.), (2, 170.)], old), 20.);
+        assert_eq!(anchor_shift(&[(0, 0.)], old), 0.);
+    }
+
+    #[test]
+    fn only_math_pages_with_a_loose_closing_brace_hide_stand_ins() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app =
+            SmartPdfReaderApp::with_state(&ctx, Default::default(), dir.path().join("state.json"));
+        let saved = "Start © middle ªª end\n©ª\nKeep© ªx\n\n¯ ¡ ¢\n\nFinish";
+        for (name, source, hide) in [
+            ("manual.pdf", "ª", false),
+            ("math.pdf", "© ªª xª", false),
+            ("mathematics.pdf", "© ª", true),
         ] {
-            for (i, word) in line.split_whitespace().enumerate() {
-                let x = i as f32 * 0.1;
-                words.push(crate::WordBox {
-                    text: word.into(),
-                    x0: x,
-                    x1: x + 0.09,
-                    y0: y,
-                    y1: y + 0.04,
-                    continuations: vec![],
-                });
-            }
+            let tab = &mut app.tabs[0];
+            tab.current_book = Some(name.into());
+            tab.page = 1;
+            tab.page_count = 1;
+            tab.page_text = source.into();
+            tab.page_text_for_page = 1;
+            tab.pdf_figures = None;
+            tab.word_cache.insert(1, boxes(&[(0.2, source)]));
+            tab.raw_cache.insert((1, 200), paper());
+            app.state
+                .books
+                .entry(name.into())
+                .or_default()
+                .translations
+                .insert(1, saved.into());
+            let shown = drawn_text(&ctx, &mut app);
+            assert!(shown.iter().any(|line| line == "Keep© ªx"));
+            assert_eq!(
+                shown.iter().any(|line| line == "Start middle end"),
+                hide,
+                "{shown:?}"
+            );
+            assert_eq!(
+                shown.iter().any(|line| line == "¯ ¡ ¢" || line == "©ª"),
+                !hide
+            );
+            assert_eq!(app.state.books[name].translations[&1], saved);
         }
-        let source =
-            "A line of text with seven words\n\nFigure 2-1\n\nThe last line also has seven words";
-        assert!(pdf_strips(&raw, &words, source, false).is_empty());
-        for row in 45..90 {
-            raw.rgba[row * 400 + 80] = 0;
+    }
+
+    #[test]
+    fn truth_table_starts_at_its_header_and_leaves_prose_letters_alone() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app =
+            SmartPdfReaderApp::with_state(&ctx, Default::default(), dir.path().join("state.json"));
+        let tab = &mut app.tabs[0];
+        tab.current_book = Some("math.pdf".into());
+        tab.page = 1;
+        tab.page_count = 1;
+        tab.page_text = "Letters T and F occur in prose here.\nA\n\nB\n\nA ⇒B\n\nT\n\nT\n\nT\n\nF\n\nT\n\nT\n\nSome more words about the letter A.\n\nT".into();
+        tab.page_text_for_page = 1;
+        tab.word_cache.insert(
+            1,
+            boxes(&[
+                (0.2, "Letters T and F occur in prose here."),
+                (0.25, "A B A ⇒ B"),
+                (0.28, "T T T"),
+                (0.31, "F T T"),
+                (0.36, "Some more words about the letter A."),
+                (0.4, "T"),
+            ]),
+        );
+        let mut raw = paper();
+        for r in 125..155 {
+            raw.rgba[r * 800 + 60] = 0;
         }
-        let strips = pdf_strips(&raw, &words, source, false);
+        tab.raw_cache.insert((1, 200), raw);
+        app.state
+            .books
+            .entry("math.pdf".into())
+            .or_default()
+            .translations
+            .insert(1, tab.page_text.clone());
+        let shown = drawn_text(&ctx, &mut app);
+        let strips = &app.tabs[0].pdf_figures.as_ref().unwrap().strips;
         assert_eq!(strips.len(), 1);
         assert_eq!(strips[0].0, 1);
-        assert!((strips[0].1.top() - 0.15).abs() < 0.001);
-        assert!((strips[0].1.bottom() - 0.5).abs() < 0.001);
-        words.retain(|w| w.y0 != 0.50);
-        assert_eq!(pdf_strips(&raw, &words, source, false)[0].0, 2);
+        assert!(strips[0].1.bottom() >= 0.32);
+        assert_eq!(shown.iter().filter(|s| *s == "T").count(), 1, "{shown:?}");
+        assert!(!shown
+            .iter()
+            .any(|s| matches!(s.as_str(), "A" | "B" | "A ⇒B" | "F")));
+        assert!(shown.iter().any(|s| s.contains("T and F")));
     }
 
     #[test]
-    fn selectable_equations_need_no_unexplained_ink() {
-        let mut raw = crate::RawRenderedPage {
-            width: 10,
-            height: 200,
-            rgba: vec![255; 8000],
-            crop: Default::default(),
-        };
-        let words = vec![crate::WordBox {
-            text: "x∈A".into(),
-            x0: 0.4,
-            x1: 0.6,
-            y0: 0.45,
-            y1: 0.55,
-            continuations: vec![],
-        }];
-        for row in 91..108 {
-            raw.rgba[row * 40 + 20] = 0;
-        }
-        let strips = pdf_strips(&raw, &words, "x∈A", true);
-        assert_eq!(strips.len(), 1);
-        assert!(strips[0].1.top() < 0.45 && strips[0].1.bottom() > 0.55);
-    }
-
-    #[test]
-    fn scan_keeps_the_complete_raster_after_ocr() {
-        let raw = crate::RawRenderedPage {
-            width: 1,
-            height: 1,
-            rgba: vec![0; 4],
-            crop: Default::default(),
-        };
-        let strips = pdf_strips(&raw, &[], "Recognized words", false);
-        assert_eq!(
-            strips,
-            [(0, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)))]
+    fn saved_and_live_labels_are_shown_only_in_the_picture() {
+        use crate::{storage::AppState, BookTab};
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut app =
+            SmartPdfReaderApp::with_state(&ctx, AppState::default(), dir.path().join("state.json"));
+        let mut tab = BookTab::new(1, &app.state);
+        tab.current_book = Some("fixture.pdf".into());
+        tab.page = 1;
+        tab.page_count = 1;
+        tab.page_text =
+            "Input Node\n\nFigure 2: Nodes\n\nThe last line also has seven words".into();
+        tab.page_text_for_page = 1;
+        tab.word_cache.insert(
+            1,
+            boxes(&[
+                (0.2, "Input Node"),
+                (0.35, "Figure 2: Nodes"),
+                (0.4, "The last line also has seven words"),
+            ]),
         );
+        tab.raw_cache.insert(
+            (1, 100),
+            crate::RawRenderedPage {
+                width: 100,
+                height: 100,
+                rgba: vec![0; 40000],
+                crop: Default::default(),
+            },
+        );
+        app.tabs.push(tab);
+        app.activate_tab(1);
+        app.state
+            .books
+            .entry("fixture.pdf".into())
+            .or_default()
+            .translations
+            .insert(1, "Duplicate\n\nCaption\n\nOriginal".into());
+        let draw = |app: &mut SmartPdfReaderApp| drawn_text(&ctx, app);
+        let saved = draw(&mut app);
+        assert!(
+            saved.iter().any(|s| s == "Caption") && !saved.iter().any(|s| s == "Duplicate"),
+            "{saved:?}"
+        );
+        for combined in [
+            "Input Node Figure 2: Nodes",
+            "ورودی شکل ۲",
+            "این یک جمله است.",
+        ] {
+            app.state
+                .books
+                .get_mut("fixture.pdf")
+                .unwrap()
+                .translations
+                .insert(1, format!("{combined}\n\nFirst\n\nSecond"));
+            let shown = draw(&mut app);
+            assert!(
+                shown.contains(&persian_bidi::reorder_line_for_egui(combined)),
+                "{shown:?}"
+            );
+        }
+        let live = app
+            .live
+            .begin(crate::live::Job::Background, "fixture.pdf", 1, &ctx);
+        live.set_total(3);
+        live.ready(0, "Repeated");
+        live.ready(2, "Updated");
+        let shown = draw(&mut app);
+        assert!(
+            shown.iter().any(|s| s == "Updated") && !shown.iter().any(|s| s == "Repeated"),
+            "{shown:?}"
+        );
+        app.state
+            .books
+            .get_mut("fixture.pdf")
+            .unwrap()
+            .translations
+            .insert(1, "Unaligned".into());
+        assert!(draw(&mut app).iter().any(|s| s == "Unaligned"));
     }
 
     #[test]
@@ -860,7 +682,7 @@ mod tests {
         let book = app.state.books.entry("fixture.pdf".into()).or_default();
         book.translations.insert(1, page("بند"));
         let palette = app.current_eye_profile().tone.palette();
-        let mut draw = |app: &mut SmartPdfReaderApp, wheel: f32| {
+        let draw = |app: &mut SmartPdfReaderApp, wheel: f32| {
             let mut input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 720.0))),
                 ..Default::default()
@@ -896,6 +718,23 @@ mod tests {
         let before = draw(&mut app, 0.0);
         let first = persian_bidi::reorder_line_for_egui("بند 0");
         assert!(before.iter().all(|(text, _)| *text != first));
+        app.tabs[1].raw_cache.insert(
+            (1, 200),
+            crate::RawRenderedPage {
+                rgba: vec![0; 400000],
+                ..paper()
+            },
+        );
+        app.tabs[1]
+            .word_cache
+            .insert(1, boxes(&[(0.2, "Paragraph 0"), (0.3, "Figure 2")]));
+        let loaded = draw(&mut app, 0.);
+        assert!(app.tabs[1].pdf_figures.is_some());
+        assert!(
+            loaded.iter().any(|(s, y)| s == &before.last().unwrap().0
+                && (y - before.last().unwrap().1).abs() < 1.5),
+            "{before:?} {loaded:?}"
+        );
         let live = app
             .live
             .begin(crate::live::Job::Background, "fixture.pdf", 1, &ctx);
