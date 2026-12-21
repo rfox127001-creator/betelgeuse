@@ -17,17 +17,20 @@ pub const PROGRAM_PAGE: &str = "https://github.com/ggml-org/llama.cpp/releases";
 const IDLE: Duration = Duration::from_secs(5 * 60);
 /// Opening a model from a slow disk can take minutes.
 const START_LIMIT: Duration = Duration::from_secs(180);
-// Budget even a byte per token: 480 source + 192 glossary + 256 instructions (including retry)
-// and chat template, leaving 608 tokens for the more expensive Persian answer.
-const CONTEXT: usize = 1536;
-const MAX_CHARS: usize = 480;
-const TERM_BYTES: usize = 192;
+// About 300 tokens for the source, 400 for the glossary, 100 for the request and 700 for
+// the Persian answer. A cut answer is an error, so unusual text cannot lose its end silently.
+const CONTEXT: usize = 2048;
+/// Whole paragraphs translate better than parts: the model sees what `it` stands for.
+const MAX_CHARS: usize = 1_200;
+const TERM_BYTES: usize = 900;
 
 fn slots(cpus: usize) -> usize {
     match cpus {
         0..=3 => 1,
         4..=7 => 2,
-        _ => 3,
+        // Eight paragraphs read the model from memory together. On four cores that took
+        // less time and less processor work than three.
+        _ => 8,
     }
 }
 
@@ -164,6 +167,23 @@ fn translate_piece(
     Ok(first)
 }
 
+/// Cuts a long paragraph between sentences. Only a single endless sentence is cut inside.
+fn pieces(prose: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for sentence in crate::built_in::sentences(prose) {
+        for part in crate::translator::chapter_chunks(sentence, MAX_CHARS) {
+            match out.last_mut() {
+                Some(open) if open.chars().count() + part.chars().count() < MAX_CHARS => {
+                    open.push(' ');
+                    open.push_str(part);
+                }
+                _ => out.push(part.to_owned()),
+            }
+        }
+    }
+    out
+}
+
 fn translate_with(
     text: &str,
     glossary: &Glossary,
@@ -177,16 +197,11 @@ fn translate_with(
         match part {
             Part::Blank => {}
             Part::Prose(prose) if prose.chars().any(char::is_alphabetic) => {
-                // Bound UTF-8 bytes too when an English paragraph includes other scripts.
-                let width = prose.chars().map(char::len_utf8).max().unwrap_or(1);
-                for (index, piece) in crate::translator::chapter_chunks(&prose, MAX_CHARS / width)
-                    .into_iter()
-                    .enumerate()
-                {
+                for (index, piece) in pieces(&prose).into_iter().enumerate() {
                     if index > 0 {
                         out.push(" ".to_owned());
                     }
-                    jobs.push((out.len(), piece.to_owned()));
+                    jobs.push((out.len(), piece));
                     out.push(String::new());
                 }
             }
@@ -351,6 +366,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paragraphs_are_cut_only_between_sentences() {
+        let short = "The keys belong to the map; it needs to ensure that they don’t change.";
+        assert_eq!(pieces(short), [short]);
+        let long = vec![short; 40].join(" ");
+        let cut = pieces(&long);
+        assert!(cut.len() > 1 && cut.iter().all(|piece| piece.ends_with("change.")));
+        assert_eq!(cut.join(" "), long);
+        assert!(pieces(&"word ".repeat(600)).len() > 1);
+    }
+
+    #[test]
     fn missing_pieces_are_explained_and_nothing_starts() {
         let glossary = Glossary::default();
         let ask = |program: &str, model: &str| {
@@ -444,7 +470,7 @@ mod tests {
 
     #[test]
     fn parallel_answers_keep_page_order() {
-        assert_eq!([3, 4, 7, 8].map(slots), [1, 2, 2, 3]);
+        assert_eq!([3, 4, 7, 8].map(slots), [1, 2, 2, 8]);
         let barrier = std::sync::Barrier::new(2);
         let result = translate_with(
             "First.\n\nSecond.",
