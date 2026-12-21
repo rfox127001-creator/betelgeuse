@@ -1,11 +1,13 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::borrow::Cow;
 use std::path::Path;
 
 use crate::ai_server;
 use crate::epub::{BlockKind, Chapter};
 use crate::glossary::{self, Glossary};
 use crate::offline_model;
+use crate::titles::{self, Usage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TranslatorBackend {
@@ -221,6 +223,19 @@ pub fn translate_cancellable(
     if text.is_empty() {
         return Err("Select or enter text to translate.".to_string());
     }
+    // A PDF page has no marked headings, so they are recognised by their capitals.
+    let plain;
+    let text = if explain || cfg.backend == TranslatorBackend::OpenAiCompatible {
+        text
+    } else {
+        let usage = Usage::read([text]);
+        plain = text
+            .split('\n')
+            .map(|line| titles::plain_case(line, &usage))
+            .collect::<Vec<_>>()
+            .join("\n");
+        &plain
+    };
     let glossary = Glossary::for_page(&cfg.glossary, text);
     if !explain && !text.chars().any(char::is_alphabetic) {
         return Ok(text.to_owned());
@@ -308,53 +323,135 @@ pub fn translate_chapter(
     if let Some(entries) = glossary::for_book(&cfg.glossary, &page, "") {
         cfg.glossary = entries;
     }
-    translate_chapter_with(chapter, &cancelled, |chunk| {
+    // The small model takes eight paragraphs at once; a language model loses lines in long texts.
+    let portion = match cfg.backend {
+        TranslatorBackend::OpenAiCompatible => 2_800,
+        _ => 8_000,
+    };
+    let result = translate_chapter_with(chapter, portion, &cancelled, |chunk| {
         translate_cancellable(&cfg, chunk, false, Some(&cancelled))
-    })
+    });
+    // Engines stop with an empty text when the reader cancels.
+    if cancelled() {
+        return Ok(None);
+    }
+    result
 }
 
 fn translate_chapter_with(
     chapter: &Chapter,
+    portion: usize,
     cancelled: impl Fn() -> bool,
     mut translate: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Option<String>, String> {
-    let mut translated = Vec::new();
-    // Reserve blank lines for block boundaries in the existing plain-text cache.
-    for block in &chapter.blocks {
+    let usage = Usage::read(
+        chapter
+            .blocks
+            .iter()
+            .filter(|block| block.kind != BlockKind::Preformatted)
+            .map(|block| block.text.as_str()),
+    );
+    // Headings are sent like ordinary sentences, and their "Chapter 4." is set in Persian here.
+    let texts: Vec<(Option<String>, Cow<str>)> = chapter
+        .blocks
+        .iter()
+        .map(|block| {
+            if !matches!(block.kind, BlockKind::Heading(_)) {
+                return (None, Cow::Borrowed(block.text.as_str()));
+            }
+            let (label, title) = match titles::label(&block.text) {
+                Some((label, title)) => (Some(label), title),
+                None => (None, block.text.as_str()),
+            };
+            (label, Cow::Owned(titles::plain_case(title, &usage)))
+        })
+        .collect();
+    let mut labels: Vec<(usize, &str)> = Vec::new();
+    let mut translated: Vec<String> = Vec::new();
+    let mut open: Vec<&str> = Vec::new();
+    let mut size = 0;
+    // Paragraphs travel together: an engine can work on several at once.
+    let mut send = |open: &mut Vec<&str>, translated: &mut Vec<String>| {
+        let done = translate_blocks(open, &mut translate)?;
+        translated.extend(done);
+        open.clear();
+        Ok::<(), String>(())
+    };
+    for (block, (label, text)) in chapter.blocks.iter().zip(&texts) {
         if cancelled() {
             return Ok(None);
         }
         match block.kind {
             BlockKind::Ornament | BlockKind::Image { .. } => continue,
             BlockKind::Preformatted => {
+                send(&mut open, &mut translated)?;
+                size = 0;
                 translated.push(block.text.clone());
                 continue;
             }
             _ => {}
         }
-        let mut parts = Vec::new();
-        for chunk in chapter_chunks(&block.text, 2_800) {
-            if cancelled() {
-                return Ok(None);
-            }
-            let output = translate(chunk)?;
-            if cancelled() {
-                return Ok(None);
-            }
-            if output.trim().is_empty() {
+        if !open.is_empty() && size + text.len() > portion {
+            send(&mut open, &mut translated)?;
+            size = 0;
+        }
+        if let Some(label) = label {
+            labels.push((translated.len() + open.len(), label));
+        }
+        size += text.len();
+        open.push(text);
+    }
+    if cancelled() {
+        return Ok(None);
+    }
+    send(&mut open, &mut translated)?;
+    for (index, label) in labels {
+        translated[index] = format!("{label} {}", translated[index]);
+    }
+    Ok((!cancelled() && !translated.is_empty()).then(|| translated.join("\n\n")))
+}
+
+/// Returns one text per block. Blank lines separate blocks in the saved translation,
+/// so an answer with another number of paragraphs is asked for again block by block.
+fn translate_blocks(
+    blocks: &[&str],
+    translate: &mut impl FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<String>, String> {
+    if blocks.len() > 1 {
+        let answer = translate(&blocks.join("\n\n"))?;
+        let texts: Vec<String> = answer
+            .split("\n\n")
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty())
+            .collect();
+        // An empty answer is a cancelled or failed request, not a wrong division.
+        if texts.len() == blocks.len() || texts.is_empty() {
+            return if texts.is_empty() {
+                Err("The translation service returned empty text.".to_owned())
+            } else {
+                Ok(texts)
+            };
+        }
+    }
+    let mut out = Vec::new();
+    for block in blocks {
+        let mut lines = Vec::new();
+        for chunk in chapter_chunks(block, 2_800) {
+            let answer = translate(chunk)?;
+            if answer.trim().is_empty() {
                 return Err("The translation service returned empty text.".to_owned());
             }
-            parts.extend(
-                output
+            lines.extend(
+                answer
                     .lines()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|line| !line.is_empty())
                     .map(str::to_owned),
             );
         }
-        translated.push(parts.join("\n"));
+        out.push(lines.join("\n"));
     }
-    Ok((!cancelled() && !translated.is_empty()).then(|| translated.join("\n\n")))
+    Ok(out)
 }
 
 pub(crate) fn chapter_chunks(mut text: &str, max_chars: usize) -> Vec<&str> {
@@ -383,6 +480,59 @@ pub(crate) fn chapter_chunks(mut text: &str, max_chars: usize) -> Vec<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run by hand: LIVE_BOOK=book.epub LIVE_CHAPTER=5 LIVE_OUT=chapter.txt, and LIVE_GGUF
+    /// with LIVE_LLAMA for the small model.
+    #[test]
+    #[ignore = "needs a translation engine and a book"]
+    fn live_chapter() {
+        let env = |name: &str| std::env::var(name).unwrap_or_default();
+        let book = crate::epub::open(Path::new(&env("LIVE_BOOK"))).unwrap();
+        let chapter = book.chapter(env("LIVE_CHAPTER").parse().unwrap()).unwrap();
+        let mut cfg = TranslatorConfig {
+            backend: TranslatorBackend::BuiltIn,
+            ..Default::default()
+        };
+        if !env("LIVE_GGUF").is_empty() {
+            cfg.backend = TranslatorBackend::OfflineModel;
+            cfg.offline_model = env("LIVE_GGUF");
+            cfg.offline_program = env("LIVE_LLAMA");
+        }
+        let started = std::time::Instant::now();
+        let text = translate_chapter(&cfg, chapter, || false).unwrap().unwrap();
+        println!(
+            "{} blocks, {:?}, matched: {}",
+            chapter.blocks.len(),
+            started.elapsed(),
+            chapter.translations(&text).is_some()
+        );
+        std::fs::write(env("LIVE_OUT"), text).unwrap();
+        offline_model::stop();
+    }
+
+    #[test]
+    fn paragraphs_travel_together_and_keep_their_blocks() {
+        let blocks = ["One.", "Two.", "Three."];
+        let mut calls = 0;
+        let good = translate_blocks(&blocks, &mut |text| {
+            calls += 1;
+            Ok(text.replace('.', "!"))
+        });
+        assert_eq!(
+            (calls, good.unwrap()),
+            (1, vec!["One!".into(), "Two!".into(), "Three!".into()])
+        );
+        // An answer that joins two paragraphs must not move the others.
+        let mut calls = 0;
+        let repaired = translate_blocks(&blocks, &mut |text| {
+            calls += 1;
+            Ok(if calls == 1 { "One Two\n\nThree" } else { text }.to_owned())
+        });
+        assert_eq!(
+            (calls, repaired.unwrap()),
+            (4, blocks.map(str::to_owned).to_vec())
+        );
+    }
 
     #[test]
     fn only_the_exact_old_glossary_is_upgraded() {
@@ -453,6 +603,7 @@ mod tests {
         let mut calls = Vec::new();
         let output = translate_chapter_with(
             &chapter,
+            2_800,
             || false,
             |chunk| {
                 calls.push(chunk.to_owned());
@@ -471,6 +622,7 @@ mod tests {
         let cancelled = Cell::new(false);
         let output = translate_chapter_with(
             &chapter,
+            2_800,
             || cancelled.get(),
             |chunk| {
                 assert_eq!(chunk, "Before");
@@ -486,8 +638,35 @@ mod tests {
             .blocks
             .retain(|block| block.kind == BlockKind::Ornament);
         assert_eq!(
-            translate_chapter_with(&ornament_only, || false, |_| unreachable!()).unwrap(),
+            translate_chapter_with(&ornament_only, 2_800, || false, |_| unreachable!()).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn headings_are_sent_as_sentences_and_keep_their_number() {
+        use crate::epub::Block;
+        let block = |kind, text: &str| Block {
+            kind,
+            text: text.into(),
+            rtl: None,
+            list: None,
+        };
+        let chapter = Chapter {
+            blocks: vec![
+                block(BlockKind::Paragraph, "Our systems like nice things."),
+                block(BlockKind::Preformatted, "Nice Things"),
+                block(BlockKind::Heading(1), "Chapter 4. Systems Have Nice Things"),
+                block(BlockKind::Paragraph, "Graydon Hoare"),
+            ],
+            text: String::new(),
+            word_count: 0,
+            words_before: 0,
+        };
+        let output = translate_chapter_with(&chapter, 2_800, || false, |text| Ok(text.into()));
+        assert_eq!(
+            output.unwrap().unwrap(),
+            "Our systems like nice things.\n\nNice Things\n\nفصل 4. Systems have nice things\n\nGraydon Hoare"
         );
     }
 

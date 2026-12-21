@@ -740,6 +740,23 @@ fn parse_xhtml(
                         '\u{2028}'
                     }),
                     "td" | "th" => text.push(' '),
+                    // A formula inside a sentence belongs to the sentence.
+                    "img" if attr(&attrs, "data-tex").is_some() => {
+                        let tex = attr(&attrs, "data-tex").unwrap_or("").trim();
+                        let tex = ["\\(", "\\["]
+                            .iter()
+                            .find_map(|open| tex.strip_prefix(open))
+                            .map_or(tex, |tex| {
+                                tex.trim_end_matches("\\)").trim_end_matches("\\]")
+                            });
+                        let tex = tex
+                            .strip_prefix('{')
+                            .and_then(|tex| tex.strip_suffix('}'))
+                            .unwrap_or(tex);
+                        text.push(' ');
+                        text.push_str(tex);
+                        text.push(' ');
+                    }
                     "img" | "image" => {
                         flush(
                             &mut blocks,

@@ -24,6 +24,7 @@ mod process;
 mod reader_canvas;
 mod reading_progress;
 mod storage;
+mod titles;
 mod translation_queue;
 mod translator;
 mod tts;

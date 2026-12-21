@@ -226,7 +226,8 @@ fn translate_with(
                 let mut state = queue.lock().unwrap();
                 let error = match result {
                     Ok(answer) if answer.chars().count() <= piece.chars().count() * 4 + 200 => {
-                        state.1[index] = answer.trim().to_owned();
+                        // One paragraph stays one line, so blank lines keep separating paragraphs.
+                        state.1[index] = answer.split_whitespace().collect::<Vec<_>>().join(" ");
                         continue;
                     }
                     Ok(_) => "This model repeats itself instead of translating. Choose a translation model.".into(),

@@ -239,6 +239,18 @@ fn checked_batch(
 mod tests {
     use super::*;
 
+    /// Run by hand: LIVE_LINES=file.txt prints the translation of each line.
+    #[cfg(feature = "built-in-translator")]
+    #[test]
+    #[ignore = "needs the model files"]
+    fn live_lines() {
+        let file = std::env::var_os("LIVE_LINES").unwrap();
+        for line in std::fs::read_to_string(file).unwrap().lines() {
+            let glossary = Glossary::for_page(crate::glossary::DEFAULT, line);
+            println!("{line}\n    {}", translate(line, &glossary, None).unwrap());
+        }
+    }
+
     #[test]
     fn cuts_paragraphs_into_sentences() {
         assert_eq!(

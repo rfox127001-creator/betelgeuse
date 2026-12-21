@@ -993,6 +993,9 @@ fn spread_preview() {
         book.translations
             .insert(page, std::fs::read_to_string(file).unwrap());
     }
+    if let Ok(scroll) = std::env::var("READER_SCROLL") {
+        book.epub_scroll = scroll.parse().unwrap();
+    }
     let palette = app.current_eye_profile().tone.palette();
     let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440.0, 1200.0));
     let output = ctx.run(
