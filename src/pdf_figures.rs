@@ -17,6 +17,10 @@ pub(super) struct PdfFigures {
 }
 
 impl PdfFigures {
+    pub(super) fn picture_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.strips.iter().map(|&(_, r)| r).chain(self.mixed.values().map(|equation| equation.rect))
+    }
+
     pub(super) fn new(
         texture: egui::TextureId,
         raw: &RawRenderedPage,

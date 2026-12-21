@@ -135,6 +135,7 @@ impl SmartPdfReaderApp {
         let tab = &self.tabs[self.active_tab];
         let page = tab.page;
         let chapter = tab.epub.is_some();
+        let can_translate = !tab.translating && !tab.page_text.trim().is_empty();
         let key = self.current_key_str();
         let cached = key
             .as_ref()
@@ -150,7 +151,7 @@ impl SmartPdfReaderApp {
         ui.horizontal_wrapped(|ui| {
             translate = ui
                 .add_enabled(
-                    !tab.translating && !tab.page_text.trim().is_empty(),
+                    can_translate,
                     egui::Button::new(if chapter {
                         "Translate This Chapter"
                     } else {
@@ -158,6 +159,7 @@ impl SmartPdfReaderApp {
                     }),
                 )
                 .clicked();
+            self.notebook_paragraph_menu(ui, page);
         });
         if translate {
             self.translate_text(ctx, false, true);
@@ -261,6 +263,7 @@ impl SmartPdfReaderApp {
             .filter(|old| old.page == page && (old.revision != revision || old.texture != texture));
         let mut next_anchor = None;
         let mut shift = 0.0;
+        let mut save_picture = None;
         let figures = pdf.and(tab.pdf_figures.as_ref());
         if let Some(text) = cached.or_else(|| figures.map(|f| &f.reflowed)) {
             let size = self.state.persian_font_size.clamp(14.0, 26.0);
@@ -277,17 +280,23 @@ impl SmartPdfReaderApp {
                     // Places in the text itself, so the reader's own scrolling does not count.
                     let origin = ui.min_rect().top();
                     let mut tops = Vec::new();
-                    let draw_picture = |ui: &mut egui::Ui, uv: Rect| {
+                    let mut draw_picture = |ui: &mut egui::Ui, uv: Rect| {
                         let Some((id, aspect)) = pdf else { return };
                         let image_width = width * (uv.width() * 1.5).min(1.0);
-                        let (area, _) = ui.allocate_exact_size(
+                        let (area, image) = ui.allocate_exact_size(
                             egui::vec2(
                                 image_width,
                                 image_width * aspect * uv.height() / uv.width(),
                             ),
-                            Sense::hover(),
+                            Sense::click(),
                         );
                         ui.painter().image(id, area, uv, egui::Color32::WHITE);
+                        image.context_menu(|ui| {
+                            if ui.button("Add to notebook").clicked() {
+                                save_picture = Some(uv);
+                                ui.close_menu();
+                            }
+                        });
                     };
                     for i in 0..=parts.len() {
                         if let Some(figures) = figures {
@@ -388,6 +397,7 @@ impl SmartPdfReaderApp {
                 },
             );
         }
+        if let Some(uv) = save_picture { self.add_notebook_pdf_figure(page, uv); }
     }
 }
 

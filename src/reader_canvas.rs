@@ -303,7 +303,7 @@ impl SmartPdfReaderApp {
         } else {
             None
         };
-        let track_scrolling = target.is_none() && !geometry_changed;
+        let mut track_scrolling = target.is_none() && !geometry_changed;
         let mut scroll = egui::ScrollArea::both()
             .id_salt((
                 "pdf-canvas",
@@ -392,6 +392,21 @@ impl SmartPdfReaderApp {
                 .fold(0.0, f32::max)
                 + 2.0 * PAGE_GUTTER
         };
+        if let Some((page, word)) = self.tabs[self.active_tab].notebook_jump {
+            let tab = &self.tabs[self.active_tab];
+            if let Some(words) = tab.word_cache.get(&page) {
+                if let Some(word) = words.get(word) {
+                    let crop = tab.raw_cache.iter().filter(|((p, _), _)| *p == page)
+                        .min_by_key(|((_, w), _)| w.abs_diff(render_width))
+                        .map_or_else(CropBounds::default, |(_, raw)| raw.crop);
+                    let y = ((word.y0 - crop.y0) / (crop.y1 - crop.y0).max(0.01)).clamp(0.0, 1.0);
+                    let top = if layout == PageLayout::Continuous { tab.canvas_page_tops[page - 1] } else { 0.0 };
+                    offset = Some(Vec2::new(0.0, (top + y * self.page_height(page, page_width) - 20.0).max(0.0)));
+                    track_scrolling = false;
+                }
+                self.tabs[self.active_tab].notebook_jump = None;
+            }
+        }
         if let Some(offset) = offset {
             scroll = scroll.scroll_offset(offset.clamp(
                 Vec2::ZERO,
@@ -556,6 +571,7 @@ impl SmartPdfReaderApp {
             definition: String::new(),
             text: self.tabs[self.active_tab].selected_text.clone(),
             result: None,
+            is_explanation: false,
             pending: false,
         });
     }
@@ -569,6 +585,7 @@ impl SmartPdfReaderApp {
         let width = (ctx.screen_rect().width() - 38.0).clamp(160.0, 350.0);
         let mut close = false;
         let mut add_note = false;
+        let mut add_to_notebook = false;
         let mut highlight = None;
         let mut clear = false;
         let mut action = None;
@@ -622,6 +639,7 @@ impl SmartPdfReaderApp {
                         ctx.copy_text(popup.text.clone());
                         self.status_msg = "Copied PDF selection.".to_string();
                     }
+                    add_to_notebook = ui.button("Add to notebook").clicked();
                     for (explain, label) in [(false, "Translate"), (true, "Explain Simply")] {
                         if ui
                             .add_enabled(!popup.pending, egui::Button::new(label))
@@ -672,6 +690,7 @@ impl SmartPdfReaderApp {
         if let Some(explain) = action {
             popup.pending = true;
             popup.result = None;
+            popup.is_explanation = explain;
             let (popup_id, text) = (popup.id, popup.text.clone());
             let cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
             let tx = self.bg_tx.clone();
@@ -688,6 +707,17 @@ impl SmartPdfReaderApp {
         }
         if let Some((term, meaning, page)) = save_word {
             self.save_word(&term, &meaning, page, true);
+        }
+        if add_to_notebook {
+            let tab = &self.tabs[self.active_tab];
+            if let Some(popup) = &tab.selection_popup {
+                let (page, text) = (popup.page, popup.text.clone());
+                let span = tab.text_selection.map(|s| WordSpan::new(s.start_idx, s.end_idx));
+                let persian = self.notebook_translation(page, &text);
+                self.add_notebook_quote(page, span, text, persian);
+                self.clear_selection();
+            }
+            return;
         }
         if let Some(color) = highlight {
             self.save_selection_highlight(color);

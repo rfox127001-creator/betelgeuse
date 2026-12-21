@@ -212,12 +212,15 @@ impl SmartPdfReaderApp {
             .id_salt(("epub", self.tabs[self.active_tab].document_id, page))
             .drag_to_scroll(false)
             .auto_shrink([false, false]);
+        let exact = self.tabs[self.active_tab].notebook_jump.take().and_then(|(p, word)|
+            (p == page).then(|| self.tabs[self.active_tab].word_cache.get(&p)?.get(word)).flatten())
+            .map(|word| (word.y0 * layout.height - 22.0).max(0.0));
         let view = &mut self.tabs[self.active_tab].epub_view;
         let pending_fraction = view.pending_fraction.take();
         let keyboard_scroll = view.keyboard_scroll.take();
-        if pending_fraction.is_some() || keyboard_scroll.is_some() {
+        if exact.is_some() || pending_fraction.is_some() || keyboard_scroll.is_some() {
             let max_scroll = (layout.height - viewport_size).max(0.0);
-            let start = max_scroll * pending_fraction.unwrap_or(saved_fraction).clamp(0.0, 1.0);
+            let start = exact.unwrap_or_else(|| max_scroll * pending_fraction.unwrap_or(saved_fraction).clamp(0.0, 1.0));
             let delta = match keyboard_scroll {
                 Some(KeyboardScroll::Points(points)) => points,
                 Some(KeyboardScroll::Viewport(fraction)) => fraction * viewport_size,
@@ -225,6 +228,7 @@ impl SmartPdfReaderApp {
             };
             scroll = scroll.vertical_scroll_offset((start + delta).clamp(0.0, max_scroll));
         }
+        let mut save_picture = None;
         let output = scroll.show_viewport(ui, |ui, viewport| {
             let view = &mut self.tabs[self.active_tab].epub_view;
             let (content, _) = ui.allocate_exact_size(
@@ -275,6 +279,13 @@ impl SmartPdfReaderApp {
                                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                     Color32::WHITE,
                                 );
+                                let picture = ui.interact(area, ui.id().with(("notebook-picture", layout.quiet, *i, column.left().to_bits())), Sense::click());
+                                picture.context_menu(|ui| {
+                                    if ui.button("Add to notebook").clicked() {
+                                        save_picture = Some(path.clone());
+                                        ui.close_menu();
+                                    }
+                                });
                             } else {
                                 let label = if alt.is_empty() {
                                     "Image unavailable"
@@ -357,6 +368,10 @@ impl SmartPdfReaderApp {
             .count();
         self.live.set_reading(page, paragraph);
         self.tabs[self.active_tab].epub_view.layout = Some(layout);
+        if let Some(path) = save_picture {
+            let pixels = crate::epub::picture(std::path::Path::new(&book_key), &path);
+            self.add_notebook_picture(page, pixels);
+        }
         let max_scroll = (output.content_size.y - output.inner_rect.height()).max(0.0);
         let fraction = if max_scroll < 0.5 {
             1.0

@@ -13,7 +13,7 @@ pub(crate) fn is_persian_arabic(c: char) -> bool {
     )
 }
 
-fn is_combining_mark(c: char) -> bool {
+pub(crate) fn is_combining_mark(c: char) -> bool {
     matches!(c as u32, 0x064B..=0x065F | 0x0670 | 0x06D6..=0x06ED)
 }
 
@@ -72,11 +72,11 @@ fn joins_next(c: char) -> bool {
         .unwrap_or(false)
 }
 
-fn joins_prev(c: char) -> bool {
+pub(crate) fn joins_prev(c: char) -> bool {
     letter_forms(c).is_some()
 }
 
-fn lam_alef_ligature(alef: char, prev_joins: bool) -> Option<char> {
+pub(crate) fn lam_alef_ligature(alef: char, prev_joins: bool) -> Option<char> {
     match (alef, prev_joins) {
         ('ا', false) => Some('\u{FEFB}'),
         ('ا', true) => Some('\u{FEFC}'),
@@ -90,7 +90,7 @@ fn lam_alef_ligature(alef: char, prev_joins: bool) -> Option<char> {
     }
 }
 
-fn mirror_bracket(c: char) -> char {
+pub(crate) fn mirror_bracket(c: char) -> char {
     match c {
         '(' => ')',
         ')' => '(',
@@ -103,6 +103,20 @@ fn mirror_bracket(c: char) -> char {
         '<' => '>',
         '>' => '<',
         _ => c,
+    }
+}
+
+pub(crate) fn joins_across(c: char) -> bool {
+    joins_next(c) || c == '\u{200d}'
+}
+
+pub(crate) fn contextual_letter(c: char, prev_connects: bool, next_connects: bool) -> char {
+    let Some((iso, fin, init, med)) = letter_forms(c) else { return c };
+    match (prev_connects, next_connects, init, med) {
+        (true, true, _, Some(m)) => m,
+        (false, true, Some(ini), _) => ini,
+        (true, _, _, _) => fin,
+        _ => iso,
     }
 }
 
@@ -142,20 +156,13 @@ pub fn shape_persian_logical(input: &str) -> String {
             }
         }
 
-        if let Some((iso, fin, init, med)) = letter_forms(c) {
+        if joins_prev(c) {
             let next_char = ((i + 1)..chars.len())
                 .map(|k| chars[k])
                 .find(|&ch| !is_combining_mark(ch));
             let next_connects = next_char.map(joins_prev).unwrap_or(false);
 
-            let shaped = match (prev_connects, next_connects, init, med) {
-                (true, true, _, Some(m)) => m,
-                (false, true, Some(ini), _) => ini,
-                (true, false, _, _) => fin,
-                (true, true, _, None) => fin,
-                _ => iso,
-            };
-            out.push(shaped);
+            out.push(contextual_letter(c, prev_connects, next_connects));
         } else {
             out.push(c);
         }

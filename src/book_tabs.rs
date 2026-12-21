@@ -12,6 +12,7 @@ pub(super) struct BookTab {
     pub(super) page_aspect_ratio: f32,
     pub(super) page_input: String,
     pub(super) pending_scroll_to_page: Option<usize>,
+    pub(super) notebook_jump: Option<(usize, usize)>,
     pub(super) raw_cache: HashMap<(usize, u32), RawRenderedPage>,
     pub(super) tex_cache: HashMap<(usize, u32, EyeCareProfile), egui::TextureHandle>,
     pub(super) in_flight_renders: HashSet<(usize, u32)>,
@@ -103,6 +104,7 @@ impl BookTab {
             page_aspect_ratio: 1.294,
             page_input: "1".to_string(),
             pending_scroll_to_page: None,
+            notebook_jump: None,
             raw_cache: HashMap::new(),
             tex_cache: HashMap::new(),
             in_flight_renders: HashSet::new(),
@@ -228,6 +230,7 @@ impl SmartPdfReaderApp {
                 self.active_tab -= 1;
             }
         }
+        self.save_state();
     }
 
     pub(super) fn cycle_tabs(&mut self, backwards: bool) {

@@ -16,6 +16,10 @@ mod highlights;
 mod inspect;
 mod libre;
 mod live;
+mod notebook;
+mod notebook_editor;
+mod notebook_export;
+mod notebook_panel;
 mod model_files;
 mod ocr;
 mod offline_model;
@@ -81,6 +85,7 @@ const ZOOM_BASE_WIDTH: f32 = 740.0;
 enum SideTab {
     Translate,
     Notes,
+    Notebook,
     EyeCare,
     Settings,
     Vocab,
@@ -154,6 +159,7 @@ enum BgEvent {
     AiSetup(ai_setup::AiSetupEvent),
     VoiceInstalled(Result<(), String>),
     SaveFailed(String),
+    NotebookPictureReady((String, String), Option<egui::ColorImage>),
     QueuePageSaved(usize, std::io::Result<()>),
     SearchDone {
         document_id: u64,
@@ -251,6 +257,7 @@ struct SelectionPopup {
     definition: String,
     text: String,
     result: Option<Result<String, String>>,
+    is_explanation: bool,
     pending: bool,
 }
 
@@ -302,6 +309,7 @@ struct SmartPdfReaderApp {
     preparation_thread: Option<std::thread::ThreadId>,
     ai_setup: ai_setup::AiSetup,
     status_msg: String,
+    notebook_ui: notebook_panel::NotebookUi,
     side_open: bool,
     side_tab: SideTab,
     eye_bar_open: bool,
@@ -420,6 +428,7 @@ impl SmartPdfReaderApp {
             preparation_thread: None,
             ai_setup: ai_setup::AiSetup::default(),
             status_msg: String::new(),
+            notebook_ui: notebook_panel::NotebookUi::default(),
             side_open: false,
             side_tab: SideTab::Translate,
             eye_bar_open: false,
@@ -433,6 +442,7 @@ impl SmartPdfReaderApp {
     }
 
     fn save_state(&mut self) {
+        self.notebook_ui.save_at = None;
         self.state.open_tabs = self
             .tabs
             .iter()
@@ -755,6 +765,9 @@ impl SmartPdfReaderApp {
 
     fn change_location(&mut self, next: usize, scroll_canvas: bool, sequential: bool) {
         let clamped = next.clamp(1, self.tabs[self.active_tab].page_count);
+        if scroll_canvas {
+            self.tabs[self.active_tab].notebook_jump = None;
+        }
         let previous = self.tabs[self.active_tab].page;
         if clamped != previous {
             self.stop_read_aloud();
@@ -1657,6 +1670,9 @@ impl SmartPdfReaderApp {
                 BgEvent::VoiceInstalled(result) => self.apply_voice_install(result),
                 BgEvent::AiSetup(event) => self.apply_ai_setup(event),
                 BgEvent::SaveFailed(error) => self.status_msg = error,
+                BgEvent::NotebookPictureReady(key, image) => {
+                    self.notebook_picture_ready(ctx, key, image);
+                }
                 BgEvent::QueuePageSaved(page, result) => {
                     if let Some(queue) = &mut self.translation_queue {
                         queue.pending_saves -= 1;
@@ -2406,6 +2422,7 @@ impl SmartPdfReaderApp {
         self.poll_read_aloud(ctx);
         self.update_eye_schedule(ctx);
         self.sync_eye_visuals(ctx);
+        self.poll_notebook_save(ctx);
         if let Some(deadline) = self.tabs[self.active_tab].pending_zoom_save {
             let delay = deadline.saturating_duration_since(Instant::now());
             if delay.is_zero() {
@@ -2575,7 +2592,9 @@ impl SmartPdfReaderApp {
 
         let document_id = self.tabs[self.active_tab].document_id;
         // Left Collapsible Table of Contents & Bookmarks Sidebar (GNOME Papers layout with bottom switcher)
-        if self.state.toc_open && self.tabs[self.active_tab].current_book.is_some() {
+        let notebook_open = self.side_open && self.side_tab == SideTab::Notebook;
+        if self.state.toc_open && self.tabs[self.active_tab].current_book.is_some()
+            && !(notebook_open && ctx.screen_rect().width() < 760.0) {
             egui::SidePanel::left("toc_panel")
                 .resizable(true)
                 .default_width(250.0)
@@ -2683,14 +2702,18 @@ impl SmartPdfReaderApp {
         // Right Study / Translation / Notes / Eye-Care / Settings Panel
         if self.side_open
             && self.tabs[self.active_tab].current_book.is_some()
-            && !self.tabs[self.active_tab].bilingual_split
+            && (!self.tabs[self.active_tab].bilingual_split || notebook_open)
         {
-            egui::SidePanel::right("study_panel")
-                .resizable(true)
-                .default_width(370.0)
-                .min_width(270.0)
-                .max_width(440.0)
-                .show(ctx, |panel| {
+            let max_width = (ctx.available_rect().width() * 0.51).clamp(145.0, 540.0);
+            let min_width = 200.0_f32.min(max_width);
+            let panel = if notebook_open {
+                let width = self.state.notebook_width.unwrap_or(350.0).clamp(min_width, max_width);
+                egui::SidePanel::right("notebook_panel").resizable(false).exact_width(width)
+            } else {
+                egui::SidePanel::right("study_panel").resizable(true)
+                    .default_width(370.0).min_width(270.0).max_width(440.0)
+            };
+            let panel = panel.show(ctx, |panel| {
                     // Keep content at the chosen panel width even when a widget needs more room.
                     let bounds = panel.available_rect_before_wrap();
                     panel.allocate_rect(bounds, Sense::hover());
@@ -2701,11 +2724,15 @@ impl SmartPdfReaderApp {
                         ui.selectable_value(&mut self.side_tab, SideTab::Translate, "Translate");
                         ui.selectable_value(&mut self.side_tab, SideTab::EyeCare, "Eye Care");
                         ui.selectable_value(&mut self.side_tab, SideTab::Notes, "Notes");
+                        ui.selectable_value(&mut self.side_tab, SideTab::Notebook, "Notebook");
                         ui.selectable_value(&mut self.side_tab, SideTab::Vocab, "Vocab");
                         ui.selectable_value(&mut self.side_tab, SideTab::Settings, "AI Setup");
                     });
                     ui.separator();
 
+                    if notebook_open && self.side_tab != SideTab::Notebook {
+                        self.tabs[self.active_tab].bilingual_split = false;
+                    }
                     match self.side_tab {
                         SideTab::Translate => {
                             ui.horizontal_wrapped(|ui| {
@@ -2762,7 +2789,8 @@ impl SmartPdfReaderApp {
                                     ctx.copy_text(self.tabs[self.active_tab].translation_output.clone());
                                     self.status_msg = "Copied Persian translation to clipboard.".to_string();
                                 }
-});
+                                self.notebook_paragraph_menu(ui, self.tabs[self.active_tab].page);
+                            });
                             ui.add_space(4.0);
 
                             egui::Frame::group(ui.style())
@@ -2792,6 +2820,7 @@ impl SmartPdfReaderApp {
                                 .show(ui, |ui| self.draw_eye_care_controls(ctx, ui));
                         }
                         SideTab::Notes => self.draw_notes(ui, palette),
+                        SideTab::Notebook => self.draw_notebook(ui, palette),
                         SideTab::Vocab => self.draw_vocabulary(ui),
                         SideTab::Settings => {
                             egui::ScrollArea::vertical()
@@ -2800,6 +2829,9 @@ impl SmartPdfReaderApp {
                         }
                     }
                 });
+            if notebook_open {
+                self.resize_notebook(ctx, panel.response.rect, min_width, max_width, palette);
+            }
         }
 
         let canvas_bg = palette.canvas_bg;
@@ -3206,13 +3238,13 @@ impl SmartPdfReaderApp {
     fn draw_study_toggle(&mut self, ui: &mut egui::Ui) {
         if ui
             .selectable_label(
-                self.side_open && !self.tabs[self.active_tab].bilingual_split,
+                self.side_open && (!self.tabs[self.active_tab].bilingual_split || self.side_tab == SideTab::Notebook),
                 "Study",
             )
-            .on_hover_text("Open Translation, Eye Care, Notes and AI Setup")
+            .on_hover_text("Open study tools and notebook")
             .clicked()
         {
-            if self.tabs[self.active_tab].bilingual_split {
+            if self.tabs[self.active_tab].bilingual_split && self.side_tab != SideTab::Notebook {
                 self.tabs[self.active_tab].bilingual_split = false;
                 self.side_open = true;
             } else {
@@ -3236,6 +3268,7 @@ impl SmartPdfReaderApp {
             self.draw_study_toggle(ui);
             self.draw_find_toggle(ui);
         }
+        self.notebook_pdf_figure_menu(ui);
         for (forward, label, shortcut) in
             [(false, "Back", "Alt+Left"), (true, "Forward", "Alt+Right")]
         {

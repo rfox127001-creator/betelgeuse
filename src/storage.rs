@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use crate::eye_care::{AutoSchedule, EyeTone, Sharpness};
+use crate::notebook::{self, Notebook};
 use crate::translator::TranslatorConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -81,6 +82,7 @@ pub struct BookState {
     pub epub_word_count: usize,
     pub bookmarks: Vec<usize>,
     pub notes: Vec<BookNote>,
+    pub notebook: Notebook,
     pub translations: HashMap<usize, String>,
     /// Engine that wrote each translation; missing for pages saved by older versions.
     pub translated_by: HashMap<usize, String>,
@@ -154,6 +156,7 @@ pub struct AppState {
     pub persian_line_spacing: f32,
     pub tts_speed: f32,
     pub vocabulary: Vec<VocabEntry>,
+    pub notebook_width: Option<f32>,
     #[serde(default = "default_true")]
     pub toc_open: bool,
     pub zoom_percent: u32,
@@ -199,6 +202,7 @@ impl Default for AppState {
             persian_line_spacing: 1.55,
             tts_speed: 1.0,
             vocabulary: Vec::new(),
+            notebook_width: None,
             toc_open: true,
             zoom_percent: 120,
             fit_width: true,
@@ -268,7 +272,7 @@ mod tests {
         fs::write(&path, original).unwrap();
         let mut saved = Saved {
             revision: revision(&path).unwrap(),
-            other: FromOtherWindow::default(),
+            ..Saved::default()
         };
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
         // Privileged test runners may still be able to create files there.
@@ -354,6 +358,7 @@ mod tests {
         assert_eq!(book.furthest_page, 0);
         assert_eq!(book.reading_seconds, 0);
         assert_eq!(book.epub_scroll, 0.0);
+        assert_eq!(book.notebook, Notebook::default());
     }
 
     #[test]
@@ -392,9 +397,16 @@ mod tests {
 
     #[test]
     fn study_backup_export_and_import_round_trip() {
-        let mut state = AppState::default();
-        state.eye_tone = EyeTone::GruvboxDark;
-        state.open_tabs = vec!["/books/c23.pdf".into()];
+        let mut state = AppState {
+            eye_tone: EyeTone::GruvboxDark,
+            open_tabs: vec!["/books/c23.pdf".into()],
+            notebook_width: Some(356.0),
+            ..AppState::default()
+        };
+        let notebook = &mut state.books.entry("/books/c23.pdf".into()).or_default().notebook;
+        notebook.earlier_offered = true;
+        notebook.blocks.push(notebook::Block::new(notebook::Source::Text, "# یادداشت\nLinux ۱۴۰۳".into()));
+        notebook.blocks[0].direction = notebook::Direction::Rtl;
         state.vocabulary.push(VocabEntry {
             term: "mutex".into(),
             meaning_fa: "قفل انحصاری".into(),
@@ -411,6 +423,40 @@ mod tests {
         assert_eq!(restored.open_tabs, vec!["/books/c23.pdf"]);
         assert_eq!(restored.vocabulary.len(), 1);
         assert_eq!(restored.vocabulary[0].term, "mutex");
+        assert_eq!(restored.books["/books/c23.pdf"].notebook, state.books["/books/c23.pdf"].notebook);
+        assert_eq!(restored.notebook_width, Some(356.0));
+    }
+
+    #[test]
+    fn concurrent_writers_preserve_notebook_additions_edits_and_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut a = AppState::default();
+        let blocks = &mut a.books.entry("book".into()).or_default().notebook.blocks;
+        blocks.push(notebook::Block::new(notebook::Source::Text, "original".into()));
+        blocks.push(notebook::Block::new(notebook::Source::Text, "remove".into()));
+        StateWriter::new(path.clone(), |_, r| r.unwrap()).save(&a, Some(1));
+        let mut b = load_state_from(&path);
+        let (tx, rx) = mpsc::channel();
+        let writer = || {
+            let tx = tx.clone();
+            StateWriter::new(path.clone(), move |_, result| tx.send(result).unwrap())
+        };
+        let (first, second) = (writer(), writer());
+        let blocks = |s: &mut AppState| -> Vec<notebook::Block> {
+            s.books.get_mut("book").unwrap().notebook.blocks.clone()
+        };
+        a.books.get_mut("book").unwrap().notebook.blocks[0].text = "ویرایش".into();
+        a.books.get_mut("book").unwrap().notebook.blocks.remove(1);
+        b.books.get_mut("book").unwrap().notebook.blocks[0].text = "Linux".into();
+        b.books.get_mut("book").unwrap().notebook.blocks.push(notebook::Block::new(notebook::Source::Text, "new".into()));
+        for (state, writer) in [(&a, &first), (&b, &second), (&a, &first), (&b, &second)] {
+            writer.save(state, Some(1));
+            rx.recv().unwrap().unwrap();
+        }
+        let mut texts: Vec<_> = blocks(&mut load_state_from(&path)).into_iter().map(|b| b.text).collect();
+        texts.sort();
+        assert_eq!(texts, ["Linux", "new", "ویرایش"]);
     }
 }
 
@@ -543,9 +589,17 @@ impl FromOtherWindow {
     }
 }
 
+#[derive(Default)]
 struct Saved {
     revision: Option<Revision>,
     other: FromOtherWindow,
+    local_notebooks: HashMap<String, Notebook>,
+    disk_notebooks: HashMap<String, Notebook>,
+}
+
+fn notebooks(state: &AppState) -> HashMap<String, Notebook> {
+    state.books.iter().filter(|(_, b)| b.notebook != Notebook::default())
+        .map(|(key, b)| (key.clone(), b.notebook.clone())).collect()
 }
 
 // Atomic replacement changes the inode even when two writes share a timestamp.
@@ -586,9 +640,13 @@ impl StateWriter {
         page_saved: impl Fn(Option<usize>, io::Result<()>) + Send + 'static,
     ) -> Self {
         let (sender, receiver) = mpsc::channel::<SaveRequest>();
-        let mut saved = revision(&path).map(|revision| Saved {
-            revision,
-            other: FromOtherWindow::default(),
+        let mut saved = revision(&path).map(|revision| {
+            let disk = if revision.is_some() {
+                fs::read(&path).ok().and_then(|raw| serde_json::from_slice(&raw).ok())
+                    .map_or_else(HashMap::new, |state| notebooks(&state))
+            } else { HashMap::new() };
+            Saved { revision, local_notebooks: disk.clone(), disk_notebooks: disk,
+                ..Saved::default() }
         });
         let worker = thread::spawn(move || {
             let mut next = receiver.recv().ok();
@@ -657,10 +715,20 @@ fn write_state(path: &Path, state: &mut AppState, saved: &mut Saved) -> io::Resu
     if revision(path)? != saved.revision {
         // Another window saved in the meantime. If the file is damaged, ours replaces it.
         if let Ok(other) = serde_json::from_slice(&fs::read(path).unwrap_or_default()) {
+            saved.disk_notebooks = notebooks(&other);
             saved.other = FromOtherWindow::find(state, other);
         }
     }
+    let local_notebooks = notebooks(state);
     saved.other.add_to(state);
+    let empty = Notebook::default();
+    for (key, book) in &mut state.books {
+        book.notebook = notebook::merge(
+            saved.local_notebooks.get(key).unwrap_or(&empty),
+            local_notebooks.get(key).unwrap_or(&empty),
+            saved.disk_notebooks.get(key).unwrap_or(&empty),
+        );
+    }
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_extension(format!("{}-{serial}.tmp", std::process::id()));
@@ -681,6 +749,8 @@ fn write_state(path: &Path, state: &mut AppState, saved: &mut Saved) -> io::Resu
         let next = revision(&temp)?;
         fs::rename(&temp, path)?;
         saved.revision = next;
+        saved.local_notebooks = local_notebooks;
+        saved.disk_notebooks = notebooks(state);
         Ok(())
     })();
     if result.is_err() {

@@ -433,7 +433,7 @@ impl SmartPdfReaderApp {
 
     fn draw_backup(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
         ui.small(
-            "Save or restore all bookmarks, highlights, notes, Persian translations, OCR pages, and vocabulary in one file. The API key is not included.",
+            "Save or restore bookmarks, highlights, notes, notebooks, translations, OCR pages, and vocabulary. The API key is not included.",
         );
         ui.horizontal_wrapped(|ui| {
             if ui.button("Backup Study Data…").clicked() {

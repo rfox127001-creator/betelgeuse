@@ -175,6 +175,13 @@ impl SmartPdfReaderApp {
                 .collect();
             (self.tabs[self.active_tab].page, quote, None)
         };
+        let persian = if span.is_some()
+            && self.state.books.get(&key).is_none_or(|book| book.notebook.auto_highlights)
+        {
+            self.notebook_translation(page, &quote)
+        } else {
+            String::new()
+        };
         let book = self.state.books.entry(key).or_default();
         if let Some(span) = span {
             if let Some((index, previous)) =
@@ -186,6 +193,7 @@ impl SmartPdfReaderApp {
                 if !note.is_empty() {
                     previous.note = note;
                 }
+                book.notebook.capture_highlight(previous, persian);
                 self.save_state();
                 self.invalidate_eye_textures();
                 return Some(index);
@@ -199,6 +207,9 @@ impl SmartPdfReaderApp {
             color: self.tabs[self.active_tab].note_color,
             span,
         });
+        if span.is_some() {
+            book.notebook.capture_highlight(&book.notes[index], persian);
+        }
         self.save_state();
         self.invalidate_eye_textures();
         Some(index)

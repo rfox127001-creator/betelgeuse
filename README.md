@@ -31,7 +31,17 @@ No Electron. No WebView. No Node.js. Just a single native Rust binary (`eframe`/
   - **Translate whole book** runs in the background, saves every page, and continues where it stopped. An editable glossary keeps terms the same in the whole book.
   - Instant offline EN → FA CS glossary, **One-Click Vocabulary Saver** with **Anki (`.tsv`)** & Markdown export, **Scanned PDF OCR** (`tesseract` or vision AI), and offline **Read Aloud TTS** (`piper` / `spd-say` / `espeak-ng`).
 - **Multi-Book Tabs, Bookshelf & Full Study Backup:**
-  - Open multiple PDF/EPUB books in tabs with automatic session restore, cover-preview Bookshelf library, and one-click JSON backup & restore of all bookmarks, highlights, notes, translations, and vocabulary.
+  - Open multiple PDF/EPUB books in tabs with automatic session restore, cover-preview Bookshelf library, and one-click JSON backup & restore of bookmarks, highlights, notes, notebooks, translations, and vocabulary.
+
+## Study Notebook
+
+Open **Study → Notebook** (or **Tools → Study → Notebook** in a small window). Drag the panel edge to resize it. Each book has its own notebook, and the panel stays open as you turn pages.
+
+- New highlights are added by default. Turn off **Add highlights automatically** to keep future highlights out of the notebook. You can add earlier highlights when first offered.
+- Choose **Add to notebook** on a text selection or in the translation controls. For a picture, right-click an EPUB image or a figure in the PDF translation pane. On a PDF you can also use **Tools → Add figure to notebook**, without running translation.
+- Write under any block, or use **+ Text**. Use `# ` for headings, `- ` for lists, and `**bold**`. **Preview writing** is in the block menu, along with move and remove actions. Click a page or chapter number to return to the source.
+- Paragraphs follow their first strong letter. Click **Auto** to force **RTL** or **LTR** for that block. **Shift+Space** inserts a Persian half-space. Text is saved and copied in logical order.
+- **Export** writes HTML, Markdown, or Word to a folder you choose. HTML embeds the pictures and prints to PDF from a browser. Markdown embeds pictures as data URLs, which some Markdown viewers block.
 
 ---
 
