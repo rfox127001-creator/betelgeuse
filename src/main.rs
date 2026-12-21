@@ -23,6 +23,7 @@ mod pdf_engine;
 mod pdf_figures;
 mod pdf_references;
 mod persian_bidi;
+mod persian_text;
 mod piper;
 mod process;
 mod reader_canvas;
