@@ -80,7 +80,9 @@ Open **Study → AI Setup** (in a narrow window, Study is in the **Tools** menu)
    - The model translates up to three paragraphs at once at low priority on the CPU. It uses half the logical CPUs, with at least one thread. No graphics card is needed.
    - A 2 GB model needs about 2 GB of free memory. It closes 5 minutes after the last page.
 
-None of these is needed to read books. The glossary includes Linux and Rust terms. An unchanged default glossary updates automatically. You can edit **AI Setup → Glossary** with one entry per line, such as `container = کانتینر`.
+You can read books without setting up translation. The built-in translator and the small offline model check new translations for missing numbers, code and sentences, unexpected characters and repeated text. The built-in translator retries only the affected sentence if a check fails or a protected word disappears. The small model tries a passage once more if a check fails or it misses at least two glossary terms. It keeps the better result. These checks leave saved pages alone.
+
+In **AI Setup → Glossary**, enter one translation per line, such as `container = کانتینر`. Entries before the first section apply to every book. Put `[rust]` or `[linux]` on its own line to start a section for that topic. Betelgeuse looks for a topic in the title, then the filename, then the page or chapter. For example, the word `Cargo` can identify a Rust page. If you edited your glossary, your entries stay as you saved them.
 
 Press **Test Translation** to check your choice. The API key is stored in Betelgeuse's settings file on your computer and is left out of backups.
 

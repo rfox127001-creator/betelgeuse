@@ -17,8 +17,8 @@ pub const PROGRAM_PAGE: &str = "https://github.com/ggml-org/llama.cpp/releases";
 const IDLE: Duration = Duration::from_secs(5 * 60);
 /// Opening a model from a slow disk can take minutes.
 const START_LIMIT: Duration = Duration::from_secs(180);
-// Budget even a byte per token: 480 source + 192 glossary + 128 instructions
-// and chat template, leaving 736 tokens for the more expensive Persian answer.
+// Budget even a byte per token: 480 source + 192 glossary + 256 instructions (including retry)
+// and chat template, leaving 608 tokens for the more expensive Persian answer.
 const CONTEXT: usize = 1536;
 const MAX_CHARS: usize = 480;
 const TERM_BYTES: usize = 192;
@@ -117,27 +117,51 @@ pub fn translate(
 
 /// Small translation models follow one short request better than many rules.
 fn prompt(text: &str, terms: &[String]) -> String {
-    let request = format!(
-        "Translate the following text into Persian, without additional explanation.\n\n{text}"
-    );
+    let mut request = String::new();
     let mut budget = TERM_BYTES;
-    let terms: Vec<_> = terms
-        .iter()
-        .filter(|line| {
-            // Include the extra arrow byte and the line break.
-            if line.len() + 2 > budget {
-                return false;
-            }
-            budget -= line.len() + 2;
-            true
-        })
-        .map(String::as_str)
-        .collect();
-    if terms.is_empty() {
-        return request;
+    for line in terms {
+        let Some((en, fa)) = line.split_once(" = ") else {
+            continue;
+        };
+        let entry = format!("{en} translates to {fa}\n");
+        if entry.len() > budget {
+            continue;
+        }
+        budget -= entry.len();
+        if request.is_empty() {
+            request.push_str("Reference the following translations:\n");
+        }
+        request.push_str(&entry);
     }
-    let terms = terms.join("\n").replace(" = ", " -> ");
-    format!("Refer to the following translations:\n{terms}\n\n{request}")
+    if !request.is_empty() {
+        request.push('\n');
+    }
+    request.push_str("Translate the following text into Persian. Note that you must ONLY output the translated result without any additional explanation:\n\n");
+    request.push_str(text);
+    request
+}
+
+fn translate_piece(
+    text: &str,
+    terms: &[String],
+    cancelled: &dyn Fn() -> bool,
+    ask: &impl Fn(String) -> Result<String, String>,
+) -> Result<String, String> {
+    let request = prompt(text, terms);
+    let first = ask(request.clone())?;
+    let score = crate::inspect::problems(text, &first, terms);
+    if score.retry() && !cancelled() {
+        let hint = if score.serious > 0 {
+            "Keep every sentence, number and code symbol intact."
+        } else {
+            "Use the exact terminology listed below."
+        };
+        let second = ask(format!("{hint}\n{request}"))?;
+        if crate::inspect::problems(text, &second, terms) < score {
+            return Ok(second);
+        }
+    }
+    Ok(first)
 }
 
 fn translate_with(
@@ -183,7 +207,7 @@ fn translate_with(
                     let Some(job) = state.0.next() else { return };
                     job
                 };
-                let result = ask(prompt(&piece, &glossary.lines_for(&piece)));
+                let result = translate_piece(&piece, &glossary.lines_for(&piece), cancelled, &ask);
                 let mut state = queue.lock().unwrap();
                 let error = match result {
                     Ok(answer) if answer.chars().count() <= piece.chars().count() * 4 + 200 => {
@@ -355,8 +379,58 @@ mod tests {
         );
         let asked = asked.into_inner().unwrap();
         assert_eq!(asked.len(), 1);
-        assert!(asked[0].contains("container -> کانتینر") && !asked[0].contains("thread"));
+        assert!(
+            asked[0].contains("container translates to کانتینر") && !asked[0].contains("thread")
+        );
         assert!(asked[0].ends_with("\n\nThe container is restarted."));
+    }
+
+    #[test]
+    fn official_prompt_and_budget() {
+        let request = "Translate the following text into Persian. Note that you must ONLY output the translated result without any additional explanation:\n\nText";
+        assert_eq!(prompt("Text", &[]), request);
+        assert_eq!(prompt("Text",&["one = یک".into(),"two = دو".into()]),format!("Reference the following translations:\none translates to یک\ntwo translates to دو\n\n{request}"));
+        let terms = vec!["one = یک".to_owned(); 100];
+        assert!(
+            prompt("Text", &terms).len()
+                <= request.len() + "Reference the following translations:\n\n".len() + TERM_BYTES
+        );
+    }
+
+    #[test]
+    fn retry_is_local_changed_bounded_and_cancellable() {
+        let calls = Mutex::new(Vec::new());
+        let result = translate_with(
+            "First.\n\nRead 12.",
+            &Glossary::default(),
+            1,
+            &|| false,
+            |request| {
+                let mut log = calls.lock().unwrap();
+                log.push(request);
+                Ok(["اول", "بخوان", "۱۲ بخوان"][log.len() - 1].into())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, "اول\n\n۱۲ بخوان");
+        let calls = calls.into_inner().unwrap();
+        assert_ne!(calls[1], calls[2]);
+        assert!(calls[1..].iter().all(|r| r.ends_with("Read 12.")));
+        for (cancel, expected) in [(true, 1), (false, 2)] {
+            let count = std::cell::Cell::new(0);
+            let result = translate_piece("Read 12.", &[], &|| cancel, &|_| {
+                count.set(count.get() + 1);
+                Ok(if count.get() == 1 {
+                    "بخوان"
+                } else {
+                    "⁇"
+                }
+                .into())
+            })
+            .unwrap();
+            assert_eq!(result, "بخوان");
+            assert_eq!(count.get(), expected);
+        }
     }
 
     #[test]

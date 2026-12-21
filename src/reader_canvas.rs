@@ -673,7 +673,7 @@ impl SmartPdfReaderApp {
             popup.pending = true;
             popup.result = None;
             let (popup_id, text) = (popup.id, popup.text.clone());
-            let cfg = self.state.translator.clone();
+            let cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
             let tx = self.bg_tx.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {

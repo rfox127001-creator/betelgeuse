@@ -12,6 +12,7 @@ mod epub_view;
 mod eye_care;
 mod glossary;
 mod highlights;
+mod inspect;
 mod libre;
 mod ocr;
 mod offline_model;
@@ -155,6 +156,22 @@ enum BgEvent {
         key: String,
         cover: Cover,
     },
+}
+
+impl BookTab {
+    fn translation_config(&self, settings: &TranslatorConfig) -> TranslatorConfig {
+        let mut cfg = settings.clone();
+        let filename = self
+            .current_book
+            .as_deref()
+            .and_then(std::path::Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
+        if let Some(entries) = glossary::for_book(&cfg.glossary, &self.title, filename) {
+            cfg.glossary = entries;
+        }
+        cfg
+    }
 }
 
 fn translate_page(
@@ -1034,7 +1051,7 @@ impl SmartPdfReaderApp {
             self.prepare_pages.clear();
             return;
         };
-        let mut cfg = self.state.translator.clone();
+        let mut cfg = tab.translation_config(&self.state.translator);
         if !cfg.can_improve() {
             self.prepare_pages.clear();
             return;
@@ -1178,7 +1195,7 @@ impl SmartPdfReaderApp {
         } else {
             "Translating to Persian…".to_string()
         };
-        let cfg = self.state.translator.clone();
+        let cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
         let tx = self.bg_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -1239,7 +1256,7 @@ impl SmartPdfReaderApp {
             pending_saves: 0,
             finished: None,
         });
-        let cfg = self.state.translator.clone();
+        let cfg = self.tabs[self.active_tab].translation_config(&self.state.translator);
         let tx = self.bg_tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {

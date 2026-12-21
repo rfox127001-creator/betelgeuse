@@ -221,7 +221,7 @@ pub fn translate_cancellable(
     if text.is_empty() {
         return Err("Select or enter text to translate.".to_string());
     }
-    let glossary = Glossary::parse(&cfg.glossary);
+    let glossary = Glossary::for_page(&cfg.glossary, text);
     if !explain && !text.chars().any(char::is_alphabetic) {
         return Ok(text.to_owned());
     }
@@ -298,8 +298,18 @@ pub fn translate_chapter(
     chapter: &Chapter,
     cancelled: impl Fn() -> bool + Sync,
 ) -> Result<Option<String>, String> {
+    let mut cfg = cfg.clone();
+    let page = chapter
+        .blocks
+        .iter()
+        .map(|b| b.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(entries) = glossary::for_book(&cfg.glossary, &page, "") {
+        cfg.glossary = entries;
+    }
     translate_chapter_with(chapter, &cancelled, |chunk| {
-        translate_cancellable(cfg, chunk, false, Some(&cancelled))
+        translate_cancellable(&cfg, chunk, false, Some(&cancelled))
     })
 }
 

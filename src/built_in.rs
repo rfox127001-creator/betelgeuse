@@ -44,7 +44,7 @@ const SHORT_FORMS: &[&str] = &[
 ];
 
 /// The model learned single sentences, so a paragraph is cut before it is translated.
-fn sentences(text: &str) -> Vec<&str> {
+pub(crate) fn sentences(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut spaces = text.char_indices().filter(|(_, c)| c.is_whitespace());
@@ -63,10 +63,10 @@ fn sentences(text: &str) -> Vec<&str> {
         let initial = opener.len() == 2 && opener.starts_with(|c: char| c.is_ascii_alphabetic());
         // A lone `?` or a macro such as `assert_eq!` is part of its sentence.
         let has_word = opener.contains(char::is_alphanumeric);
-        let ends = (has_word && bare.ends_with('?'))
+        let ends = (has_word && bare.ends_with(['?', '؟']))
             || (has_word && bare.ends_with('!') && !bare.contains('_'))
             || (bare.ends_with('.') && !SHORT_FORMS.contains(&opener.as_str()) && !initial);
-        if ends && next.is_some_and(|c| !c.is_lowercase()) {
+        if ends && next.is_some_and(|c| !c.is_lowercase() || !bare.is_ascii()) {
             out.push(before.trim());
             start = at + space.len_utf8();
         }
@@ -96,42 +96,6 @@ fn by_sentence(
             texts.join(" ")
         })
         .collect())
-}
-
-#[cfg(any(feature = "built-in-translator", test))]
-fn broken(source: &str, answer: &str) -> bool {
-    let answer = answer.trim();
-    let length = source.chars().count();
-    let size = answer.chars().count();
-    if size == 0 || (length > 40 && (size > 4 * length || size * 5 < length)) {
-        return true;
-    }
-    let mut previous = "";
-    let mut run = 0;
-    for word in answer
-        .split(|c: char| !c.is_alphanumeric() && c != '\u{200c}')
-        .filter(|w| !w.is_empty())
-    {
-        run = if word == previous { run + 1 } else { 1 };
-        if run >= 4 {
-            return true;
-        }
-        previous = word;
-    }
-    let mut mark = None;
-    run = 0;
-    for c in answer.chars().filter(|c| !c.is_whitespace()) {
-        if c.is_alphanumeric() {
-            mark = None;
-        } else {
-            run = if mark == Some(c) { run + 1 } else { 1 };
-            if run >= 4 {
-                return true;
-            }
-            mark = Some(c);
-        }
-    }
-    false
 }
 
 pub fn translate(
@@ -222,60 +186,58 @@ mod engine {
             ..Default::default()
         };
         let translator = slot.as_ref().unwrap();
-        // Restore each sentence before checking its length. Keep the unmarked
-        // English for a lost glossary mark or a failed second translation.
-        let protected: Vec<_> = sentences
-            .iter()
-            .map(|s| crate::libre::protect(s, glossary))
-            .collect();
-        let inputs: Vec<_> = protected.iter().map(|(text, _)| text.as_str()).collect();
-        let done = translator
-            .translate_batch(&inputs, &options, None)
-            .map_err(explain)?;
-        let mut answers = Vec::with_capacity(done.len());
-        let mut failed = Vec::new();
-        for ((&source, (_, kept)), (text, _)) in sentences.iter().zip(&protected).zip(done) {
-            let answer =
-                crate::libre::restore(&text, kept).filter(|answer| !super::broken(source, answer));
-            if answer.is_none() {
-                failed.push(answers.len());
+        super::checked_batch(sentences, glossary, |inputs, retry| {
+            if retry {
+                options.beam_size = 1;
+                options.no_repeat_ngram_size = 3;
             }
-            answers.push(answer.unwrap_or_else(|| source.to_owned()));
-        }
-        if !failed.is_empty() {
-            options.beam_size = 1;
-            options.no_repeat_ngram_size = 3;
-            let plain: Vec<_> = failed.iter().map(|&i| sentences[i]).collect();
-            let retries = translator
-                .translate_batch(&plain, &options, None)
-                .map_err(explain)?;
-            for (index, (answer, _)) in failed.into_iter().zip(retries) {
-                if !super::broken(sentences[index], &answer) {
-                    answers[index] = answer;
-                }
-            }
-        }
-        Ok(answers)
+            translator
+                .translate_batch(inputs, &options, None)
+                .map(|batch| batch.into_iter().map(|(answer, _)| answer).collect())
+                .map_err(explain)
+        })
     }
+}
+
+#[cfg(any(feature = "built-in-translator", test))]
+fn checked_batch(
+    sentences: &[&str],
+    glossary: &Glossary,
+    mut send: impl FnMut(&[&str], bool) -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
+    // Restore each sentence before checking its length. Keep the unmarked
+    // English for a lost glossary mark or a failed second translation.
+    let protected: Vec<_> = sentences
+        .iter()
+        .map(|s| crate::libre::protect(s, glossary))
+        .collect();
+    let inputs: Vec<_> = protected.iter().map(|(text, _)| text.as_str()).collect();
+    let done = send(&inputs, false)?;
+    let mut answers = Vec::with_capacity(done.len());
+    let mut failed = Vec::new();
+    for ((&source, (_, kept)), text) in sentences.iter().zip(&protected).zip(done) {
+        let answer = crate::libre::restore(&text, kept)
+            .filter(|answer| crate::inspect::problems(source, answer, &[]).serious == 0);
+        if answer.is_none() {
+            failed.push(answers.len());
+        }
+        answers.push(answer.unwrap_or_else(|| source.to_owned()));
+    }
+    if !failed.is_empty() {
+        let plain: Vec<_> = failed.iter().map(|&i| sentences[i]).collect();
+        let retries = send(&plain, true)?;
+        for (index, answer) in failed.into_iter().zip(retries) {
+            if crate::inspect::problems(sentences[index], &answer, &[]).serious == 0 {
+                answers[index] = answer;
+            }
+        }
+    }
+    Ok(answers)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rejects_runs_and_extreme_sentence_lengths() {
-        for bad in ["  ", "سلام سلام سلام سلام.", "پایان!!!!", "؟ ؟ ؟ ؟"] {
-            assert!(broken("Short.", bad));
-        }
-        assert!(!broken("Short.", "سلام سلام سلام..."));
-        let source = "x".repeat(50);
-        assert!(broken(&source, &"ب".repeat(9)));
-        assert!(!broken(&source, &"ب".repeat(10)));
-        assert!(!broken(&source, &"ب".repeat(200)));
-        assert!(broken(&source, &"ب".repeat(201)));
-        assert!(!broken(&"x".repeat(40), "ب"));
-    }
 
     #[test]
     fn cuts_paragraphs_into_sentences() {
@@ -294,6 +256,30 @@ mod tests {
         );
         assert_eq!(sentences("Use * and ? now. The assert_eq! X").len(), 2);
         assert!(sentences("  ").is_empty());
+    }
+
+    #[test]
+    fn only_the_sentence_with_a_lost_mark_is_retried() {
+        let result = by_sentence(
+            &["Read it. Open file_name. Close it.".into()],
+            |sentences| {
+                checked_batch(sentences, &Glossary::default(), |batch, retry| {
+                    if retry {
+                        assert_eq!(batch, ["Open file_name."]);
+                        Ok(vec!["file_name را باز کنید.".into()])
+                    } else {
+                        assert_eq!(batch, ["Read it.", "Open ZQ0.", "Close it."]);
+                        Ok(vec![
+                            "بخوانید.".into(),
+                            "باز کنید.".into(),
+                            "ببندید.".into(),
+                        ])
+                    }
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(result, ["بخوانید. file_name را باز کنید. ببندید."]);
     }
 
     #[test]

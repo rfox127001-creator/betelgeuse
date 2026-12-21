@@ -142,7 +142,7 @@ fn is_code_word(word: &str) -> bool {
                 && word[i + 1..].starts_with(|c: char| c.is_ascii_alphabetic())
         })
     };
-    if !word.is_ascii() || NOT_CODE.contains(&word) {
+    if word.is_empty() || !word.is_ascii() || NOT_CODE.contains(&word) {
         return false;
     }
     let chars: Vec<char> = word.chars().collect();
@@ -160,13 +160,87 @@ fn is_code_word(word: &str) -> bool {
         && letters < chars.len()
         && !ordinal
         && chars.iter().all(char::is_ascii_alphanumeric);
-    camel
+    let option = word
+        .strip_prefix('-')
+        .is_some_and(|flag| flag.len() == 1 && flag.starts_with(|c: char| c.is_ascii_alphabetic()));
+    let reference = word.strip_prefix(['&', '*']).is_some_and(|name| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    });
+    option
+        || reference
+        || ["./", "../", "~/"]
+            .iter()
+            .any(|prefix| word.starts_with(prefix))
+        || word.contains('\\')
+        || camel
         || acronym
         || number
         || (letters > 0 && (word.contains('_') || word.contains("::") || word.contains("()")))
         || (letters > 0 && (word.starts_with("--") || word.starts_with(['/', '$', '@'])))
         || inner('.')
         || (inner('/') && word.matches('/').count() > 1)
+}
+
+// A call or generic must be attached to an identifier. Stop at its matching
+// delimiter, even if another call or type is nested inside it.
+fn expression(text: &str) -> Option<&str> {
+    let head = match text.as_bytes() {
+        [b'A'..=b'Z', b':', b' ', ..] => &text[3..],
+        _ => text,
+    };
+    let open = head.find(|c: char| !c.is_ascii_alphanumeric() && !"_:.!".contains(c))?;
+    if open == 0 || !head[..open].contains(|c: char| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    let (left, right) = match head.as_bytes()[open] {
+        b'(' => ('(', ')'),
+        b'<' if head.starts_with(|c: char| c.is_ascii_uppercase()) => ('<', '>'),
+        _ => return None,
+    };
+    let mut depth = 0;
+    for (i, c) in head.char_indices().skip_while(|(i, _)| *i < open) {
+        if c == left {
+            depth += 1;
+        }
+        if c == right {
+            depth -= 1;
+            if depth == 0 {
+                return Some(&text[..text.len() - head.len() + i + 1]);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn code_words(mut text: &str) -> Vec<(usize, &str)> {
+    let length = text.len();
+    let mut words = Vec::new();
+    while !text.is_empty() {
+        text = text.trim_start_matches(|c: char| c.is_whitespace() || "(\"'“‘[`".contains(c));
+        let start = length - text.len();
+        if let Some(expr) = expression(text) {
+            words.push((start, expr));
+            text = text[expr.len()..].trim_start_matches(['!', '?']);
+            continue;
+        }
+        let end = text.find(char::is_whitespace).unwrap_or(text.len());
+        let word = &text[..end];
+        text = &text[end..];
+        let bare = word.trim_end_matches(['.', ',', ';', ':', '"', '\'', '”', '’', ']', ')', '`']);
+        if matches!(bare, "*" | "?" | "!" | "&" | "|" | "~" | ">" | "<") {
+            words.push((start, bare));
+            continue;
+        }
+        let core = bare.trim_end_matches(['!', '?']);
+        let core = core
+            .strip_suffix("’s")
+            .or_else(|| core.strip_suffix("'s"))
+            .unwrap_or(core);
+        if is_code_word(core) {
+            words.push((start, core));
+        }
+    }
+    words
 }
 
 /// Replaces code words and glossary terms by marks that LibreTranslate copies unchanged.
@@ -179,36 +253,21 @@ pub(crate) fn protect(text: &str, glossary: &Glossary) -> (String, Vec<String>) 
         kept.push(value);
         format!("ZQ{}", kept.len() - 1)
     };
-    let (text, _) = glossary.replace(text, &mut mark);
     let mut out = String::with_capacity(text.len());
-    for piece in text.split_inclusive(char::is_whitespace) {
-        let word = piece.trim_end();
-        let space = &piece[word.len()..];
-        let core = word
-            .trim_start_matches(['(', '"', '\'', '“', '‘', '['])
-            .trim_end_matches(['.', ',', ';', ':', '!', '?', '"', '\'', '”', '’', ']']);
-        let core = if core.contains('(') {
-            core
-        } else {
-            core.trim_end_matches(')')
-        };
-        let core = core
-            .strip_suffix("’s")
-            .or_else(|| core.strip_suffix("'s"))
-            .unwrap_or(core);
-        if core.is_empty() || core.contains("ZQ") || !is_code_word(core) {
-            out.push_str(piece);
-            continue;
+    let mut previous = 0;
+    for (start, code) in code_words(text) {
+        out.push_str(&text[previous..start]);
+        out.push_str(&mark(code.to_owned()));
+        previous = start + code.len();
+        if let Some(owner) = ["’s", "'s"]
+            .iter()
+            .find(|suffix| text[previous..].starts_with(**suffix))
+        {
+            previous += owner.len();
         }
-        let at = word.find(core).unwrap_or(0);
-        let after = word[at + core.len()..]
-            .trim_start_matches("’s")
-            .trim_start_matches("'s");
-        out.push_str(&word[..at]);
-        out.push_str(&mark(core.to_owned()));
-        out.push_str(after);
-        out.push_str(space);
     }
+    out.push_str(&text[previous..]);
+    let (out, _) = glossary.replace(&out, &mut mark);
     (out, kept)
 }
 
@@ -495,6 +554,43 @@ The container is restarted.";
             "b و a"
         );
         assert!(restore("ZQ0 ZQ0", &["a".into()]).is_none());
+    }
+
+    #[test]
+    fn symbols_and_expressions_round_trip() {
+        let code = [
+            "*",
+            "?",
+            "!",
+            "&",
+            "|",
+            "~",
+            ">",
+            "<",
+            "-r",
+            "--all",
+            "&x",
+            "*r",
+            "&K",
+            "Cargo.toml",
+            "HashMap<K, V>",
+            "Vec<T>",
+            "T: Borrow<T>",
+            "gcd(14, 15)",
+            "foo()",
+            "../src/lib.rs",
+        ];
+        let text = code.join(", ");
+        let (marked, kept) = protect(&text, &Glossary::parse("cargo = کارگو"));
+        assert_eq!(kept, code);
+        assert_eq!(restore(&marked, &kept).unwrap(), text);
+        assert_eq!(code_words("Call read()?"), [(5, "read()")]);
+        assert_eq!(
+            protect("What? Use ? here.", &Glossary::default()).0,
+            "What? Use ZQ0 here."
+        );
+        let prose = "What? A well-known read/write rule (see below) - yes!";
+        assert!(code_words(prose).is_empty());
     }
 
     #[test]

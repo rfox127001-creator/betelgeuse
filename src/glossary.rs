@@ -156,7 +156,76 @@ data race = رقابت داده‌ای
 mutex = قفل انحصاری
 unit test = آزمون واحد
 integration test = آزمون یکپارچه‌سازی
+[rust]
+future = فیوچر (Future)
+trait = تریت
+lifetime = طول عمر
+slice = برش
+closure = بستار
+vector = بردار
+iterator = تکرارگر
+poll method = متد poll
+panic macro = ماکروی panic
+match expression = عبارت match
+match arm = شاخهٔ match
+move closure = بستار move
+[linux]
+wildcard = نویسهٔ جایگزین
+pathname = نام مسیر
+shell prompt = اعلان شل
+pipeline = خط لوله
+daemon = فرایند پس‌زمینه
+inode = آی‌نود
+regular file = فایل عادی
+hidden file = فایل مخفی
+root filesystem = سیستم فایل ریشه
 ";
+
+fn header(line: &str) -> Option<&str> {
+    Some(line.trim().strip_prefix('[')?.strip_suffix(']')?.trim())
+}
+
+// Prefer an explicit topic name to an indirect clue. Break ties in glossary order.
+fn topic<'a>(entries: &'a str, context: &str) -> Option<&'a str> {
+    let names: Vec<_> = entries.lines().filter_map(header).collect();
+    if names.is_empty() {
+        return None;
+    }
+    let words: Vec<_> = context.split(|c: char| !c.is_alphanumeric()).collect();
+    let has = |key: &str| words.iter().any(|word| word.eq_ignore_ascii_case(key));
+    names.iter().copied().find(|name| has(name)).or_else(|| {
+        names
+            .into_iter()
+            .find(|name| match name.to_ascii_lowercase().as_str() {
+                "rust" => has("cargo") || has("crate"),
+                "linux" => has("bash") || has("ubuntu") || has("debian"),
+                _ => false,
+            })
+    })
+}
+
+fn selected(entries: &str, name: Option<&str>) -> String {
+    let mut active = true;
+    entries
+        .lines()
+        .filter(|line| {
+            if let Some(section) = header(line) {
+                active = name.is_some_and(|n| n.eq_ignore_ascii_case(section));
+                return false;
+            }
+            active
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+// Resolve the topic once on a worker's copy. Leave sections for page detection
+// only when the book itself provides no clue.
+pub fn for_book(entries: &str, title: &str, filename: &str) -> Option<String> {
+    topic(entries, title)
+        .or_else(|| topic(entries, filename))
+        .map(|name| selected(entries, Some(name)))
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Glossary {
@@ -165,7 +234,11 @@ pub struct Glossary {
 }
 
 impl Glossary {
-    pub fn parse(text: &str) -> Self {
+    pub fn for_page(entries: &str, page: &str) -> Self {
+        Self::parse(&selected(entries, topic(entries, page)))
+    }
+
+    pub(crate) fn parse(text: &str) -> Self {
         let mut terms: Vec<_> = text
             .lines()
             .filter_map(|line| line.split_once('='))
@@ -297,10 +370,29 @@ mod tests {
     }
 
     #[test]
+    fn sections_use_book_before_page_and_whole_words() {
+        let entries = "always = a\n[rust]\nfuture = f\n[linux]\npipe = p";
+        let check = |entries: &str, page: &str| {
+            Glossary::for_page(entries, page).lines_for("always future pipe")
+        };
+        for page in ["RUST", "Cargo.toml", "crate"] {
+            assert_eq!(check(entries, page), ["always = a", "future = f"]);
+        }
+        assert_eq!(check(entries, "rusty crates cargoes"), ["always = a"]);
+        let book = for_book(entries, "Manual", "linux_guide.pdf").unwrap();
+        assert_eq!(check(&book, "Rust"), ["always = a", "pipe = p"]);
+        assert_eq!(for_book(entries, "Linux", "rust.pdf").unwrap(), book);
+        assert!(for_book(entries, "Manual", "book.pdf").is_none());
+    }
+
+    #[test]
     fn built_in_terms_are_complete() {
         assert_eq!(
             Glossary::parse(DEFAULT).terms.len(),
-            DEFAULT.lines().count()
+            DEFAULT
+                .lines()
+                .filter(|line| header(line).is_none())
+                .count()
         );
     }
 }

@@ -161,6 +161,7 @@ impl SmartPdfReaderApp {
         });
         ui.collapsing("Glossary (fixed translations)", |ui| {
             ui.small("One per line: english word = Persian word");
+            ui.small("A line like [rust] limits the entries below it to that topic until the next section.");
             changed |= ui
                 .add(
                     egui::TextEdit::multiline(&mut self.state.translator.glossary)
