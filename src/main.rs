@@ -169,6 +169,7 @@ impl BookTab {
             .and_then(std::path::Path::file_name)
             .and_then(|name| name.to_str())
             .unwrap_or_default();
+        cfg.math_book = glossary::for_book("[math]", &self.title, filename).is_some();
         if let Some(entries) = glossary::for_book(&cfg.glossary, &self.title, filename) {
             cfg.glossary = entries;
         }
@@ -180,7 +181,7 @@ fn translate_page(
     cfg: &TranslatorConfig,
     path: &std::path::Path,
     epub: Option<&EpubBook>,
-    ocr: Option<&String>,
+    pdf_text: Option<&str>,
     page: usize,
     cancelled: &AtomicBool,
     background: bool,
@@ -188,13 +189,23 @@ fn translate_page(
     let stopped = || cancelled.load(Ordering::Relaxed);
     if let Some(book) = epub {
         return match book.chapter(page) {
-            Some(chapter) => translate_chapter(cfg, chapter, stopped),
+            Some(chapter) => translate_chapter(cfg, chapter, stopped, background),
             None => Ok(None),
         };
     }
-    let text = match ocr {
-        Some(text) => text.clone(),
-        None => extract_page_text(path, page)?,
+    let text = match pdf_text {
+        Some(text) => std::borrow::Cow::Borrowed(text),
+        None => {
+            let original = extract_page_text(path, page)?;
+            if stopped() {
+                return Ok(None);
+            }
+            std::borrow::Cow::Owned(if !background && !original.is_empty() {
+                pdf_engine::reading_text(original, &extract_page_words(path, page))
+            } else {
+                original
+            })
+        }
     };
     if text.trim().is_empty() || stopped() {
         return Ok(None);
@@ -1086,7 +1097,11 @@ impl SmartPdfReaderApp {
         }
         cfg.backend = backend;
         let previous = book.translations.get(&page).cloned();
-        let ocr = book.ocr_pages.get(&page).cloned();
+        let pdf_text = book
+            .ocr_pages
+            .get(&page)
+            .cloned()
+            .or_else(|| tab.ready_pdf_text(page).map(str::to_owned));
         let epub = tab.epub.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
         self.preparing = Some(cancelled.clone());
@@ -1096,7 +1111,7 @@ impl SmartPdfReaderApp {
                 &cfg,
                 &path,
                 epub.as_deref(),
-                ocr.as_ref(),
+                pdf_text.as_deref(),
                 page,
                 &cancelled,
                 true,
@@ -1233,7 +1248,7 @@ impl SmartPdfReaderApp {
         std::thread::spawn(move || {
             let res =
                 if let Some(chapter) = epub.as_ref().and_then(|book| book.chapter(target.page)) {
-                    translate_chapter(&cfg, chapter, || false).and_then(|output| {
+                    translate_chapter(&cfg, chapter, || false, false).and_then(|output| {
                         output.ok_or_else(|| "No translatable chapter content.".to_owned())
                     })
                 } else {
@@ -1271,6 +1286,9 @@ impl SmartPdfReaderApp {
             return;
         }
         let ocr_pages = book.ocr_pages.clone();
+        let tab = &self.tabs[self.active_tab];
+        let shown_page = tab.page;
+        let shown_text = tab.ready_pdf_text(shown_page).map(str::to_owned);
         self.prepare_from(pages[0]);
         if !self.prepare_pages.is_empty() && pages.len() > 1 {
             self.prepare_pages.clone_from(&pages);
@@ -1300,7 +1318,14 @@ impl SmartPdfReaderApp {
                         &cfg,
                         &path,
                         epub.as_deref(),
-                        ocr_pages.get(&page),
+                        ocr_pages
+                            .get(&page)
+                            .map(String::as_str)
+                            .or(if page == shown_page {
+                                shown_text.as_deref()
+                            } else {
+                                None
+                            }),
                         page,
                         &cancelled,
                         false,
@@ -1498,7 +1523,14 @@ impl SmartPdfReaderApp {
                             .as_ref()
                             .and_then(|path| self.state.books.get(path.to_string_lossy().as_ref()))
                             .and_then(|book| book.ocr_pages.get(&page));
-                        tab.apply_page_text(ocr.cloned().unwrap_or(text));
+                        let text = if let Some(saved) = ocr {
+                            saved.clone()
+                        } else if let Some(words) = tab.word_cache.get(&page) {
+                            pdf_engine::reading_text(text, words)
+                        } else {
+                            text
+                        };
+                        tab.apply_page_text(text);
                     }
                 }
                 BgEvent::PageWordsReady {
@@ -1509,6 +1541,19 @@ impl SmartPdfReaderApp {
                     if let Some(index) = self.book_index(document_id) {
                         let tab = &mut self.tabs[index];
                         tab.in_flight_words.remove(&page);
+                        if tab.page == page
+                            && tab.extracted_text_ready
+                            && !words.is_empty()
+                            && !tab
+                                .current_book
+                                .as_ref()
+                                .and_then(|p| self.state.books.get(p.to_string_lossy().as_ref()))
+                                .is_some_and(|b| b.ocr_pages.contains_key(&page))
+                        {
+                            if let Some(text) = pdf_engine::reordered_text(&tab.page_text, &words) {
+                                tab.apply_page_text(text);
+                            }
+                        }
                         tab.word_cache.insert(page, words);
                         tab.tex_cache.retain(|&(p, _, _), _| p != page);
                     }
@@ -3294,7 +3339,7 @@ fn install_ui_and_persian_fonts(ctx: &egui::Context) {
         egui::FontData::from_static(include_bytes!("../assets/fonts/Vazirmatn-Regular.ttf")),
     );
     let mut code_fonts = fonts.families[&egui::FontFamily::Monospace].clone();
-    code_fonts.push("Vazirmatn".to_owned());
+    code_fonts.extend(["NotoSans".to_owned(), "Vazirmatn".to_owned()]);
     fonts
         .families
         .insert(epub_view::code_font_family(), code_fonts);

@@ -82,7 +82,7 @@ Open **Study → AI Setup** (in a narrow window, Study is in the **Tools** menu)
 
 You can read books without setting up translation. The built-in translator and the small offline model check new translations for missing numbers, code and sentences, unexpected characters and repeated text. The built-in translator retries only the affected sentence if a check fails or a protected word disappears. The small model tries a passage once more if a check fails or it misses at least two glossary terms. It keeps the better result. These checks leave saved pages alone.
 
-In **AI Setup → Glossary**, enter one translation per line, such as `container = کانتینر`. Entries before the first section apply to every book. Put `[rust]` or `[linux]` on its own line to start a section for that topic. Betelgeuse looks for a topic in the title, then the filename, then the page or chapter. For example, the word `Cargo` can identify a Rust page. If you edited your glossary, your entries stay as you saved them.
+In **AI Setup → Glossary**, enter one translation per line, such as `container = کانتینر`. Entries before the first section apply to every book. Use `[rust]`, `[linux]`, or `[math]` to group terms by topic. Betelgeuse looks for a topic in the title, then the filename, then the page or chapter. For example, `Calculus` selects the maths terms, including `derivative = مشتق`. If you edited your glossary, your entries stay as you saved them.
 
 Press **Test Translation** to check your choice. The API key is stored in Betelgeuse's settings file on your computer and is left out of backups.
 
@@ -96,7 +96,13 @@ In an EPUB, scroll over either side. Each heading, paragraph, list item, quote, 
 
 The reader loads visible PNG and JPEG pictures from the book, including those inside SVG wrappers. Pictures shrink to fit. Missing or unsupported pictures show their alternative text. Captions stay in reading order. Older translations open as plain text if the paragraph breaks or code do not match the chapter.
 
-For a PDF with selectable text, the Persian side follows the current page. The reader looks for drawings and photos between lines of text and near figure captions. It keeps a full-width slice or the whole page when the layout looks complicated. Pictures can include nearby text or be missed. If paragraph counts differ, the pictures appear above the translation. PDF columns and unmatched older translations scroll independently.
+EPUBs show common formulas as text, for example `x²`, `xₙ`, and `dy/dx`. Long or multi-line formulas get their own left-to-right block. Recognized formulas are kept out of the translation engine. If it loses their place, the reader keeps the source text instead of showing a changed formula.
+
+For a PDF with selectable text, the Persian side follows the current page. On pages with clear gutters and running text on both sides, the reader translates one column at a time. Spanning headings and figures separate the groups of columns. On other pages, it keeps Poppler’s text. Search and highlight positions do not move, and saved translations are not rewritten.
+
+The PDF reader looks for drawings and photos near figure captions and in gaps between lines. It keeps a column-width slice where the layout is clear, or a wider slice where needed. In a recognized maths book, it also shows isolated equations as page images because PDF text extraction can flatten them. Unusual layouts can still include nearby text or miss material. If paragraph counts differ, pictures appear above the translation. The two PDF panes scroll independently.
+
+For a scanned PDF, use **Run OCR**, then translate the recognized text. When the scan has no selectable words, the Persian side keeps the original page image as well as the text.
 
 ### Preview without opening a window
 

@@ -182,6 +182,26 @@ inode = آی‌نود
 regular file = فایل عادی
 hidden file = فایل مخفی
 root filesystem = سیستم فایل ریشه
+[math]
+derivative = مشتق
+differentiation = مشتق‌گیری
+partial derivative = مشتق جزئی
+limit = حد
+function = تابع
+integral = انتگرال
+integration = انتگرال‌گیری
+set = مجموعه
+subset = زیرمجموعه
+proof = اثبات
+theorem = قضیه
+equation = معادله
+polynomial = چندجمله‌ای
+coefficient = ضریب
+variable = متغیر
+intersection = اشتراک
+union = اجتماع
+empty set = مجموعهٔ تهی
+cardinality = تعداد اعضا
 ";
 
 fn header(line: &str) -> Option<&str> {
@@ -200,6 +220,14 @@ fn topic<'a>(entries: &'a str, context: &str) -> Option<&'a str> {
         names
             .into_iter()
             .find(|name| match name.to_ascii_lowercase().as_str() {
+                "math" => {
+                    has("calculus")
+                        || has("mathematics")
+                        || has("maths")
+                        || (has("proof") && has("book"))
+                        || (has("theorem") && has("proof") && has("lemma"))
+                        || (has("derivative") && has("integral") && has("function"))
+                }
                 "rust" => has("cargo") || has("crate"),
                 "linux" => has("bash") || has("ubuntu") || has("debian"),
                 _ => false,
@@ -358,6 +386,26 @@ fn plural_of(meaning: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mathematical_terms_stay_in_topic() {
+        for name in ["Calculus Made Easy", "book-of-proof.pdf", "Mathematics"] {
+            let entries = for_book(DEFAULT, name, "").unwrap();
+            assert!(entries.contains("theorem = قضیه"));
+            assert!(!entries.lines().any(|line| line == "table = جدول"));
+        }
+        assert!(!for_book(DEFAULT, "Rust", "")
+            .unwrap()
+            .contains("derivative = مشتق"));
+        assert!(Glossary::for_page(DEFAULT, "Set a limit")
+            .lines_for("set limit")
+            .is_empty());
+        assert!(
+            Glossary::for_page(DEFAULT, "The theorem in Rust sets a limit.")
+                .lines_for("set limit")
+                .is_empty()
+        );
+    }
 
     #[test]
     fn names_from_code_are_not_terms() {

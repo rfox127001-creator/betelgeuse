@@ -324,12 +324,16 @@ pub(crate) fn protect(text: &str, glossary: &Glossary) -> (String, Vec<String>) 
 
 /// Puts the kept words back. `None` means LibreTranslate lost or repeated one.
 pub(crate) fn restore(text: &str, kept: &[String]) -> Option<String> {
+    restore_marks(text, kept, "ZQ")
+}
+
+pub(crate) fn restore_marks(text: &str, kept: &[String], prefix: &str) -> Option<String> {
     let mut seen = vec![0_usize; kept.len()];
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(at) = rest.find("ZQ") {
+    while let Some(at) = rest.find(prefix) {
         out.push_str(&rest[..at]);
-        rest = &rest[at + 2..];
+        rest = &rest[at + prefix.len()..];
         let (mut index, mut used) = (0_usize, 0);
         for c in rest.chars() {
             let digit = c
@@ -725,6 +729,12 @@ The container is restarted.";
         }
         if std::env::var_os("LIVE_BUILT_IN").is_some() {
             cfg.backend = TranslatorBackend::BuiltIn;
+        }
+        if std::env::var_os("LIVE_MATH").is_some() {
+            cfg.math_book = true;
+            if let Some(entries) = crate::glossary::for_book(&cfg.glossary, "Mathematics", "") {
+                cfg.glossary = entries;
+            }
         }
         // LIVE_GGUF=model.gguf, and LIVE_LLAMA=llama-server when it is not installed.
         if let Ok(model) = std::env::var("LIVE_GGUF") {

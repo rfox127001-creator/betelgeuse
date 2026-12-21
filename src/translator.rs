@@ -58,15 +58,24 @@ pub struct TranslatorConfig {
     pub term_style: PersianTermStyle,
     #[serde(deserialize_with = "saved_glossary")]
     pub glossary: String,
+    // Resolved on the worker copy only, independent of edited glossary terms.
+    #[serde(skip)]
+    pub math_book: bool,
 }
 
 fn saved_glossary<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
     let text = String::deserialize(input)?;
-    Ok(if text == glossary::OLD_DEFAULT {
-        glossary::DEFAULT.to_owned()
-    } else {
-        text
-    })
+    Ok(
+        if text == glossary::OLD_DEFAULT
+            || glossary::DEFAULT
+                .split_once("[math]")
+                .is_some_and(|(previous, _)| text == previous)
+        {
+            glossary::DEFAULT.to_owned()
+        } else {
+            text
+        },
+    )
 }
 
 pub const BUILT_IN: &str = "Built-in translator";
@@ -120,6 +129,7 @@ impl Default for TranslatorConfig {
             improve_in_background: true,
             term_style: PersianTermStyle::PersianWithEnglish,
             glossary: glossary::DEFAULT.to_owned(),
+            math_book: false,
         }
     }
 }
@@ -213,7 +223,159 @@ pub fn translate_or_explain(
     translate_cancellable(cfg, source, explain, None)
 }
 
+// Preserve adjacent operands and operators together, so a model cannot
+// reorder the pieces of "x ∈ A" or translate one of the variables.
+fn math_span(text: &str, named_variable: bool) -> usize {
+    let mut end = 0;
+    let mut strong = false;
+    for token in text.split_whitespace() {
+        let word = token.trim_end_matches(['.', ',', ';', ':', '?', '!']);
+        let letters = word.trim_matches(['(', ')', '[', ']', '{', '}', '|']);
+        let variable = letters.chars().count() == 1 && letters.starts_with(char::is_alphabetic);
+        let operator = word.contains(|c: char| math_symbol(c) || "=+−^_<>".contains(c))
+            || matches!(word, "-" | "/" | "|" | "*" | "©" | "ª" | "¯" | "¡" | "¢");
+        let differential = matches!(word, "dx" | "dy" | "dt" | "dy/dx" | "du" | "dz")
+            || letters.split_once('(').is_some_and(|(f, arg)| {
+                f.len() == 1
+                    && f.starts_with(|c: char| c.is_ascii_alphabetic())
+                    && !arg.is_empty()
+                    && !arg.contains(char::is_whitespace)
+            });
+        let numeric = word.chars().all(|c| c.is_numeric() || "().,".contains(c));
+        if word.is_empty() || !(variable || operator || differential || numeric) {
+            break;
+        }
+        if end > 0 && text[end..].starts_with('\n') {
+            break;
+        }
+        strong |= operator
+            || differential
+            || (variable && (named_variable || !matches!(word, "a" | "I")));
+        end = text.len() - text[end..].trim_start().len() + word.len();
+        if word != token {
+            break;
+        }
+    }
+    if strong {
+        end
+    } else {
+        0
+    }
+}
+
+fn math_symbol(c: char) -> bool {
+    matches!(c,'α'..='ω'|'Α'..='Ω'|'⁰'..='ₜ') || "∈∉∅∪∩⊂⊆∫∑√∞∂≤≥≠⇒⇔∀∃∧∨×±÷²³¹".contains(c)
+}
+
+// A second, outer check is necessary: a backend can retry a sentence without
+// its ZQ marks. Give it only identifiers (which themselves get ZQ marks),
+// never the formula. Restore after polishing and fall back on lost marks.
+fn math_input(line: &str, math: bool) -> (Cow<'_, str>, Vec<String>) {
+    let mut kept = vec![];
+    let mut marked = String::new();
+    let mut rest = line;
+    let mut last = 0;
+    let explicit = line.contains('\u{2066}');
+    if !explicit && !math && !line.contains(math_symbol) {
+        return (Cow::Borrowed(line), kept);
+    }
+    while !rest.is_empty() {
+        let start = line.len() - rest.len();
+        let (value, length) = if let Some((value, tail)) = rest
+            .strip_prefix('\u{2066}')
+            .and_then(|s| s.split_once('\u{2069}'))
+        {
+            (value, rest.len() - tail.len())
+        } else if !math {
+            rest = &rest[rest
+                .find('\u{2066}')
+                .filter(|&i| i > 0)
+                .unwrap_or(rest.len())..];
+            continue;
+        } else {
+            rest = rest.trim_start();
+            if start != line.len() - rest.len() {
+                continue;
+            }
+            let plain = &rest[..rest
+                .find('\u{2066}')
+                .filter(|&i| i > 0)
+                .unwrap_or(rest.len())];
+            let named = line[..start]
+                .split_whitespace()
+                .next_back()
+                .is_some_and(|w| matches!(w.to_ascii_lowercase().as_str(), "let" | "variable"));
+            let length = math_span(plain, named);
+            if length == 0 {
+                rest = &rest[plain.find(char::is_whitespace).unwrap_or(plain.len())..];
+                continue;
+            }
+            (&rest[..length], length)
+        };
+        marked.push_str(&line[last..start]);
+        marked.push_str(&format!("mq{}", kept.len()));
+        kept.push(value.to_owned());
+        last = start + length;
+        rest = &line[last..];
+    }
+    if kept.is_empty() {
+        return (Cow::Borrowed(line), kept);
+    }
+    marked.push_str(&line[last..]);
+    (Cow::Owned(marked), kept)
+}
+
 pub fn translate_cancellable(
+    cfg: &TranslatorConfig,
+    source: &str,
+    explain: bool,
+    cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Result<String, String> {
+    if explain {
+        return translate_input(cfg, source, true, cancelled);
+    }
+    let math = cfg.math_book;
+    if !math && !source.contains(math_symbol) && !source.contains('\u{2066}') {
+        return translate_input(cfg, source, false, cancelled);
+    }
+    let originals = || source.trim().split("\n\n");
+    let blocks: Vec<_> = originals()
+        .map(|s| {
+            math_input(
+                s,
+                math || s.contains(math_symbol) && !s.contains('\u{2066}'),
+            )
+        })
+        .collect();
+    if blocks.iter().all(|(_, k)| k.is_empty()) {
+        return translate_input(cfg, source, false, cancelled);
+    }
+    let input = blocks
+        .iter()
+        .map(|(s, _)| s.as_ref())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let output = translate_input(cfg, &input, false, cancelled)?;
+    if output.trim().is_empty() {
+        return Ok(output);
+    }
+    let mut answer = output.split("\n\n");
+    if answer.clone().count() != blocks.len() {
+        return Ok(source.replace(['\u{2066}', '\u{2069}'], ""));
+    }
+    Ok(blocks
+        .iter()
+        .zip(source.trim().split("\n\n"))
+        .map(|((_, kept), original)| {
+            let part = answer.next().unwrap();
+            crate::libre::restore_marks(part, kept, "mq")
+                .unwrap_or_else(|| original.replace(['\u{2066}', '\u{2069}'], ""))
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
+fn translate_input(
     cfg: &TranslatorConfig,
     source: &str,
     explain: bool,
@@ -312,6 +474,7 @@ pub fn translate_chapter(
     cfg: &TranslatorConfig,
     chapter: &Chapter,
     cancelled: impl Fn() -> bool + Sync,
+    background: bool,
 ) -> Result<Option<String>, String> {
     let mut cfg = cfg.clone();
     let page = chapter
@@ -320,16 +483,31 @@ pub fn translate_chapter(
         .map(|b| b.text.as_str())
         .collect::<Vec<_>>()
         .join(" ");
+    cfg.math_book |= page.contains('\u{2066}') || glossary::for_book("[math]", &page, "").is_some();
     if let Some(entries) = glossary::for_book(&cfg.glossary, &page, "") {
         cfg.glossary = entries;
     }
+    // A display already separates the requests. Only group short paragraphs
+    // in inline-only foreground chapters; speculative work stays interruptible.
+    let batch = cfg.math_book
+        && !background
+        && cfg.backend == TranslatorBackend::BuiltIn
+        && !chapter
+            .blocks
+            .iter()
+            .any(|block| block.kind == BlockKind::Preformatted);
     // The small model takes eight paragraphs at once; a language model loses lines in long texts.
-    let portion = match cfg.backend {
-        TranslatorBackend::OpenAiCompatible => 2_800,
+    let portion = match (cfg.backend, batch) {
+        (_, true) => 160,
+        (TranslatorBackend::OpenAiCompatible, _) => 2_800,
         _ => 8_000,
     };
     let result = translate_chapter_with(chapter, portion, &cancelled, |chunk| {
-        translate_cancellable(&cfg, chunk, false, Some(&cancelled))
+        if cancelled() {
+            return Ok(String::new());
+        }
+        let interrupt = (!batch).then_some(&cancelled as &(dyn Fn() -> bool + Sync));
+        translate_cancellable(&cfg, chunk, false, interrupt)
     });
     // Engines stop with an empty text when the reader cancels.
     if cancelled() {
@@ -499,7 +677,9 @@ mod tests {
             cfg.offline_program = env("LIVE_LLAMA");
         }
         let started = std::time::Instant::now();
-        let text = translate_chapter(&cfg, chapter, || false).unwrap().unwrap();
+        let text = translate_chapter(&cfg, chapter, || false, false)
+            .unwrap()
+            .unwrap();
         println!(
             "{} blocks, {:?}, matched: {}",
             chapter.blocks.len(),
@@ -508,6 +688,31 @@ mod tests {
         );
         std::fs::write(env("LIVE_OUT"), text).unwrap();
         offline_model::stop();
+    }
+
+    #[test]
+    fn formula_survives_unmarked_retries() {
+        let (text, kept) = math_input("Use \u{2066}∫x² dx\u{2069} here.", true);
+        assert_eq!(text, "Use mq0 here.");
+        let (marked, words) = crate::libre::protect(&text, &Glossary::default());
+        assert_eq!(marked, "Use ZQ0 here.");
+        let translated = crate::libre::restore("از ZQ0", &words).unwrap();
+        assert_eq!(
+            crate::libre::restore_marks(&translated, &kept, "mq").unwrap(),
+            "از ∫x² dx"
+        );
+        assert!(crate::libre::restore_marks("mq0 mq0", &kept, "mq").is_none());
+        let (text, kept) = math_input("Given x ∈ B.", true);
+        assert_eq!(kept, ["x ∈ B"]);
+        assert_eq!(math_input("Assume a = b + 2.", true).1, ["a = b + 2"]);
+        assert_eq!(
+            math_input("Let a approach \u{2066}x²\u{2069}, where y varies.", true).1,
+            ["a", "x²", "y"]
+        );
+        assert_eq!(
+            crate::libre::restore_marks(&text, &kept, "mq").unwrap(),
+            "Given x ∈ B."
+        );
     }
 
     #[test]
