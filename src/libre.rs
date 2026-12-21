@@ -471,6 +471,8 @@ fn program() -> Option<PathBuf> {
     })
 }
 
+const NO_MODEL: &str = "LibreTranslate has no Persian model yet and would download it now. To allow that, run `libretranslate --load-only en,fa` yourself once, or choose Built-in in AI Setup.";
+
 /// Starts the installed LibreTranslate when the address is this computer.
 fn start(base: &str) -> Result<(), String> {
     const ADVICE: &str =
@@ -492,6 +494,10 @@ fn start(base: &str) -> Result<(), String> {
         .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
     if !running {
         let program = program().ok_or(ADVICE)?;
+        // Without its model LibreTranslate would start a large download unasked.
+        if std::env::var_os("ARGOS_PACKAGES_DIR").is_none() && !crate::built_in::libre_has_model() {
+            return Err(NO_MODEL.into());
+        }
         let child = crate::process::command(program)
             .args([
                 "--host",
@@ -526,7 +532,7 @@ fn start(base: &str) -> Result<(), String> {
         drop(slot);
         std::thread::sleep(Duration::from_millis(500));
     }
-    Err("LibreTranslate is still starting. The first time it downloads its Persian model, so try again in a few minutes.".to_owned())
+    Err("LibreTranslate is still starting, so try again in a minute.".to_owned())
 }
 
 /// Stops only the copy that this program started.

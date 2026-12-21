@@ -7,6 +7,7 @@ mod book_tabs;
 mod bookshelf;
 mod built_in;
 mod dictionary;
+mod download;
 mod epub;
 mod epub_view;
 mod eye_care;
@@ -14,6 +15,7 @@ mod glossary;
 mod highlights;
 mod inspect;
 mod libre;
+mod model_files;
 mod ocr;
 mod offline_model;
 mod pdf_engine;
@@ -256,7 +258,7 @@ struct SmartPdfReaderApp {
     read_aloud: tts::ReadAloud,
     listening: Option<tts::Listening>,
     translation_failed: bool,
-    installing_voice: bool,
+    installing_voice: Option<Arc<download::Progress>>,
     ask_for_voice: bool,
     persian_voice: Option<bool>,
     ocr_tool: Option<PathBuf>,
@@ -378,7 +380,7 @@ impl SmartPdfReaderApp {
             read_aloud: tts::ReadAloud::default(),
             listening: None,
             translation_failed: false,
-            installing_voice: false,
+            installing_voice: None,
             ask_for_voice: false,
             persian_voice: None,
             ocr_tool: tts::find_tool("tesseract"),

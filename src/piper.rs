@@ -1,12 +1,12 @@
 //! Natural local speech with Piper. The program and the Persian voice are downloaded
 //! once on request, so they do not make the installer larger.
-use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
+use crate::download::{fetch, Progress};
 use crate::process::command;
 use crate::tts::find_tool;
 
@@ -243,11 +243,11 @@ pub fn can_install() -> bool {
 }
 
 /// Downloads Piper and the Persian voice into the program's own data folder.
-pub fn install() -> Result<(), String> {
-    install_in(&data_dir())
+pub fn install(progress: &Progress) -> Result<(), String> {
+    install_in(&data_dir(), progress)
 }
 
-fn install_in(dir: &Path) -> Result<(), String> {
+fn install_in(dir: &Path, progress: &Progress) -> Result<(), String> {
     let (archive, checksum) = archive().ok_or("Install Piper yourself on this system.")?;
     let failed = |err: std::io::Error| format!("Could not save the voice: {err}");
     fs::create_dir_all(dir).map_err(failed)?;
@@ -260,8 +260,13 @@ fn install_in(dir: &Path) -> Result<(), String> {
         .join(format!("piper{}", std::env::consts::EXE_SUFFIX))
         .is_file()
     {
-        let packed = work.path().join(archive);
-        download(&format!("{PROGRAM_URL}{archive}"), checksum, &packed)?;
+        let packed = dir.join(format!("{archive}.part"));
+        fetch(
+            &format!("{PROGRAM_URL}{archive}"),
+            checksum,
+            &packed,
+            progress,
+        )?;
         // Windows 10 and later include `tar`, which also opens ZIP files.
         let tar = if cfg!(windows) {
             std::env::var_os("SystemRoot").map_or("tar".into(), |root| {
@@ -281,6 +286,7 @@ fn install_in(dir: &Path) -> Result<(), String> {
             return Err("Could not unpack Piper.".to_owned());
         }
         fs::rename(work.path().join("piper"), dir.join("piper")).map_err(failed)?;
+        let _ = fs::remove_file(&packed);
     }
     let voices = dir.join("voices");
     fs::create_dir_all(&voices).map_err(failed)?;
@@ -290,41 +296,9 @@ fn install_in(dir: &Path) -> Result<(), String> {
         (config.as_str(), VOICE_CONFIG_SHA256),
         (VOICE, VOICE_SHA256),
     ] {
-        let file = work.path().join(name);
-        download(&format!("{VOICE_URL}{name}"), checksum, &file)?;
+        let file = voices.join(format!("{name}.part"));
+        fetch(&format!("{VOICE_URL}{name}"), checksum, &file, progress)?;
         fs::rename(file, voices.join(name)).map_err(failed)?;
-    }
-    Ok(())
-}
-
-fn download(url: &str, checksum: &str, to: &Path) -> Result<(), String> {
-    let failed = |err: String| format!("Could not download the voice: {err}");
-    let answer = crate::ai_server::agent(20, 60)
-        .get(url)
-        .call()
-        .map_err(|err| failed(err.to_string()))?;
-    let mut input = answer.into_reader();
-    let mut file = fs::File::create(to).map_err(|err| failed(err.to_string()))?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 64 * 1024];
-    loop {
-        let size = input
-            .read(&mut buffer)
-            .map_err(|err| failed(err.to_string()))?;
-        if size == 0 {
-            break;
-        }
-        hash.update(&buffer[..size]);
-        file.write_all(&buffer[..size])
-            .map_err(|err| failed(err.to_string()))?;
-    }
-    let found: String = hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    if found != checksum {
-        return Err(failed("the file is damaged or was changed".to_owned()));
     }
     Ok(())
 }
@@ -359,19 +333,6 @@ mod tests {
         if let Some(voice) = find_in(dir.path(), true, None) {
             assert!(voice.model.ends_with(VOICE));
         }
-    }
-
-    #[test]
-    fn a_changed_download_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("file");
-        let (base, _seen) =
-            crate::ai_server::tests::fake_server(vec![(200, "abc".into()), (200, "abc".into())]);
-        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        download(&base, abc, &file).unwrap();
-        assert!(download(&base, VOICE_SHA256, &file)
-            .unwrap_err()
-            .contains("damaged"));
     }
 
     #[cfg(unix)]
@@ -416,7 +377,7 @@ mod tests {
     #[ignore = "downloads about 90 MB"]
     fn installs_the_persian_voice_and_speaks() {
         let dir = tempfile::tempdir().unwrap();
-        install_in(dir.path()).unwrap();
+        install_in(dir.path(), &Progress::default()).unwrap();
         let voice = PiperVoice {
             program: dir
                 .path()

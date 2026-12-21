@@ -2,13 +2,16 @@
 use eframe::egui::{self, RichText};
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::ai_server::{self, PROVIDERS};
+use crate::download::Progress;
+use crate::model_files;
 use crate::reading_progress::short_duration;
 use crate::translation_queue::{book_pages, upcoming_pages};
 use crate::translator::{translate_or_explain, PersianTermStyle, TranslatorBackend};
-use crate::{glossary, offline_model, storage, BgEvent, SmartPdfReaderApp};
+use crate::{built_in, glossary, offline_model, storage, BgEvent, SmartPdfReaderApp};
 
 const SAMPLE: &str =
     "The container has a memory leak, so Kubernetes restarts it when the liveness probe fails.";
@@ -21,12 +24,14 @@ pub struct AiSetup {
     pub busy: bool,
     confirm_book: bool,
     pub redo_other_engines: bool,
+    download: Option<Arc<Progress>>,
 }
 
 pub enum AiSetupEvent {
     Models(Result<Vec<String>, String>),
     Found(Option<(String, Vec<String>)>),
     Tested(Result<(String, f32), String>),
+    ModelInstalled(Result<(), String>),
 }
 
 impl SmartPdfReaderApp {
@@ -67,6 +72,13 @@ impl SmartPdfReaderApp {
             AiSetupEvent::Tested(Ok((text, seconds))) => {
                 self.tabs[self.active_tab].translation_output = text;
                 format!("It works ({seconds:.1} s). The sample is in the Translate tab.")
+            }
+            AiSetupEvent::ModelInstalled(result) => {
+                self.ai_setup.download = None;
+                match result {
+                    Ok(()) => "The built-in translator is ready.".to_owned(),
+                    Err(error) => error,
+                }
             }
             AiSetupEvent::Models(Err(error)) | AiSetupEvent::Tested(Err(error)) => error,
         };
@@ -110,6 +122,7 @@ impl SmartPdfReaderApp {
             TranslatorBackend::OpenAiCompatible => changed |= self.draw_ai_server(ctx, ui),
             TranslatorBackend::BuiltIn => {
                 ui.small("Translates inside Betelgeuse. No server or internet is needed.");
+                self.draw_built_in_model(ctx, ui);
                 changed |= ui.checkbox(&mut self.state.translator.improve_in_background,
                     "Use the small offline model to improve this page and the next two in the background.").changed();
                 changed |= self.draw_offline_model(ui);
@@ -272,6 +285,52 @@ impl SmartPdfReaderApp {
                 });
         }
         changed
+    }
+
+    /// Offers the model files only while they are missing.
+    fn draw_built_in_model(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        if !cfg!(feature = "built-in-translator") {
+            ui.label("This copy of Betelgeuse was built without the built-in translator.");
+            return;
+        }
+        if let Some(progress) = self.ai_setup.download.clone() {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("Downloading: {}%", progress.percent()));
+                if ui.button("Stop").clicked() {
+                    progress.cancel();
+                }
+            });
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
+        if built_in::find_model().is_some() {
+            return;
+        }
+        ui.label("It needs its English-Persian model once.");
+        ui.horizontal_wrapped(|ui| {
+            let free = !self.ai_setup.busy;
+            let size = model_files::SIZE / 1_000_000;
+            let download = egui::Button::new(format!("Download the model ({size} MB)"));
+            if ui.add_enabled(free, download).clicked() {
+                let progress = Arc::new(Progress::default());
+                self.ai_setup.download = Some(progress.clone());
+                self.ai_job(ctx, move || {
+                    AiSetupEvent::ModelInstalled(model_files::install(&progress))
+                });
+            }
+            let choose = egui::Button::new("Choose a downloaded file…");
+            if ui.add_enabled(free, choose).clicked() {
+                if let Some(file) = rfd::FileDialog::new()
+                    .add_filter("Model package", &["argosmodel", "zip"])
+                    .pick_file()
+                {
+                    self.ai_job(ctx, move || {
+                        AiSetupEvent::ModelInstalled(model_files::install_file(&file))
+                    });
+                }
+            }
+        });
+        ui.small("A stopped download continues where it was. The model comes from Argos Translate, and its credits are saved beside it.");
     }
 
     fn draw_offline_model(&mut self, ui: &mut egui::Ui) -> bool {

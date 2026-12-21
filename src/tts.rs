@@ -415,15 +415,23 @@ impl super::SmartPdfReaderApp {
             }
             return;
         }
+        if let Some(progress) = &self.installing_voice {
+            let label = format!("Stop download ({}%)", progress.percent());
+            if ui
+                .add(super::main_button(&label, true, accent))
+                .on_hover_text("Getting the Persian voice. You can continue later.")
+                .clicked()
+            {
+                progress.cancel();
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            return;
+        }
         if ui
-            .add_enabled(
-                !self.installing_voice,
-                super::main_button("Listen", false, accent),
-            )
+            .add(super::main_button("Listen", false, accent))
             .on_hover_text(
                 "Read in Persian from this page on. Pages without a translation are translated first.",
             )
-            .on_disabled_hover_text("Getting the Persian voice…")
             .clicked()
         {
             let voice_ready = *self
@@ -448,15 +456,18 @@ impl super::SmartPdfReaderApp {
             .show(ctx, |ui| {
                 ui.label("Listening needs a Persian voice.");
                 ui.label("It is downloaded once (about 90 MB) and then works offline.");
+                ui.label("You can stop it at any time and continue later.");
                 ui.horizontal(|ui| {
                     if ui.button("Download").clicked() {
                         self.ask_for_voice = false;
-                        self.installing_voice = true;
+                        let progress = std::sync::Arc::new(crate::download::Progress::default());
+                        self.installing_voice = Some(progress.clone());
                         self.status_msg = "Getting the Persian voice…".to_owned();
                         let (tx, ctx) = (self.bg_tx.clone(), ctx.clone());
                         std::thread::spawn(move || {
-                            let _ =
-                                tx.send(super::BgEvent::VoiceInstalled(crate::piper::install()));
+                            let _ = tx.send(super::BgEvent::VoiceInstalled(crate::piper::install(
+                                &progress,
+                            )));
                             ctx.request_repaint();
                         });
                     }
@@ -468,7 +479,7 @@ impl super::SmartPdfReaderApp {
     }
 
     pub(super) fn apply_voice_install(&mut self, result: Result<(), String>) {
-        self.installing_voice = false;
+        self.installing_voice = None;
         self.persian_voice = None;
         self.status_msg = match result {
             Ok(()) => "The Persian voice is ready. Press Listen.".to_owned(),

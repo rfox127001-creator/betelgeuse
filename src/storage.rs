@@ -426,7 +426,13 @@ pub fn state_file_path() -> PathBuf {
 
 pub fn load_state() -> AppState {
     let path = state_file_path();
-    load_state_from(&path)
+    let first_start = !path.exists();
+    let mut state = load_state_from(&path);
+    if first_start && cfg!(feature = "built-in-translator") {
+        // Nothing to install or start; people with saved settings keep their engine.
+        state.translator.backend = crate::translator::TranslatorBackend::BuiltIn;
+    }
+    state
 }
 
 fn load_state_from(path: &Path) -> AppState {

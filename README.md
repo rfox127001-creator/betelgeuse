@@ -65,13 +65,17 @@ Extract `betelgeuse-linux-x86_64.tar.gz` and run `./install.sh` inside the folde
 
 ## Set Up Translation
 
+Betelgeuse never downloads anything by itself. The translation model and the Persian voice each have a button that shows the size first. You can stop either download and continue it later, or never use it.
+
 Open **Study → AI Setup** (in a narrow window, Study is in the **Tools** menu).
 
 1. **An AI on this computer:** start Ollama or LM Studio and press **Find AI on this computer**.
 2. **An AI on your home network:** open **Address, key and model**, type the address, such as `http://server-name:8080`, then press **Load Models**.
 3. **An internet service:** choose it from the list and enter your API key. The page text is sent to that service, and the service can charge for it.
 4. **LibreTranslate:** install it once with `pip install libretranslate`.
-5. **Built-in:** get a quick Persian translation without starting a server. This needs a build with the `built-in-translator` feature and the English–Persian model files in `translation/en_fa` in the reader’s data folder or in LibreTranslate’s model folder.
+5. **Built-in:** translates inside Betelgeuse, with nothing to install or start. A new installation begins with this choice.
+   - It needs its English–Persian model once. Press **Download the model** (124 MB). A stopped or lost download continues where it was.
+   - Without internet, download [the model package](https://argos-net.com/v1/translate-en_fa-1_5.argosmodel) on another computer, bring it on a memory stick, and press **Choose a downloaded file**. If LibreTranslate already has the model, Betelgeuse uses that copy.
    - For better Persian, choose a model file and `llama-server` as described below. The background checkbox is on by default. When both files are ready, Betelgeuse prepares quick translations of the current page and the next two, then improves them with the small model. This also works for EPUB chapters.
    - Changing pages or closing the book stops background work after the paragraphs already in progress. Only saved built-in translations are upgraded. Selected text is separate.
 6. **A small AI model without internet:** choose **Small AI model (offline, from a file)**.
